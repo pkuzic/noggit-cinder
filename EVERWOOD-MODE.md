@@ -306,6 +306,120 @@ means 1.0. The Everwood game client and the server's vmap extractor honour it.
   as round(scale x 1024), uniform only. Undo and redo cover it. Outside Everwood Mode these controls leave a
   WMO's scale alone. Random size on paste never scales WMOs.
 
+## Map Check
+
+**Assist > Map Check (floating objects)...** opens the Map Check panel (a dock; it floats by default). It finds M2s and
+WMOs whose base does not sit on anything, and fixes them through the normal undo path. Every fix marks its tiles
+changed, and Ctrl+Z restores it.
+
+**Tiles.** The 64x64 picker shows the map's tiles; tiles that do not exist are greyed out. Click or drag to select.
+The first cell you touch decides whether the drag selects or clears. **Current tile**, **Loaded tiles**, **All tiles**
+and **Clear** set the selection; the count is shown below the picker. **Run check** walks the selected tiles, nearest
+to the camera first. Tiles that are not loaded are loaded in the background, at most 4 at a time, with a progress bar
+and **Cancel**. Once a tile has been checked it is unloaded again, as Noggit's own far-tile unloading would do. A
+tile that a fix changed stays loaded until it is saved. Each object is checked once, on the tile that holds its
+position.
+
+A scan never changes a tile by itself. If tiles show up as changed after a scan, that is stock Noggit: when two
+loaded tiles hold objects with the same uid, it gives one of them a new uid and marks the tile changed (the log says
+"UID ... is already in use"). The scan loads many tiles at once, so it meets these duplicates more often than
+flying around does. Those tiles stay loaded like any changed tile; save them to keep the new uids.
+
+**Speed** (Everwood map 0, RelWithDebInfo build): 2 loaded tiles with 851 objects take under 1 s. 36 tiles with
+11,717 objects take 40 s on a cold disk. 97 tiles with 40,041 objects take 15 s. The whole map, 741 tiles with
+229,756 objects, takes 870 s. The editor stays usable while a scan runs, because it works in 30 ms slices.
+
+**The base.** For an M2, every vertex is transformed by the instance (position, rotation, scale). The base is the
+band of geometry just above the lowest vertex:
+- plants: 5% of the height, clamped to 0.3..0.6 yd, so a tree's trunk ring is used and not its canopy;
+- everything else: 25% of the height, clamped to 0.4..3 yd.
+
+The lowest vertex of that band in each cell of a 5x5 grid becomes a sample. For a WMO, rays are cast straight up
+from under its box on a 7x7 grid (15x15 if fewer than 3 rays hit). The first hit is the underside, and the band is
+0.5..4 yd. WMOs larger than 256 yd are not checked.
+
+**Support.** Support under a sample is the highest of these:
+- the ADT terrain, from the exact height of the triangle under the point (holes have no terrain);
+- the Everwood voxel ground, where the column was edited (it replaces the terrain there);
+- WMO geometry (floors, bridges, rooftops);
+- other M2s (crates, tables, rocks). Plants never support anything.
+
+Only a WMO or M2 surface at most 1 yd above the sample counts. A liquid surface counts as support for base points
+from the surface down to 3 yd under it, so lily pads, boats and piers float. Inside an indoor WMO group that has a
+floor under the point, the terrain is ignored: a cellar floor under the ground is still a floor. A sample with
+nothing at all below it (an ADT hole with no WMO under it, such as a cellar door) is left out of the count.
+
+**The checks.** gap = sample height - support height.
+- **Floating**: no base sample is within the hover threshold (default **0.3 yd**) of its support. The value is the
+  smallest gap (the hover height), or "no ground".
+- **Partly floating**: some samples touch, but at least the hanging share (default **20%**) hang more than the
+  threshold (2x the threshold for plants). Partly floating needs 3 or more samples with support. The value is the
+  share and the largest gap.
+- **Buried**: every sample is sunk deeper than **2 yd**. This check is off by default, because many rocks are sunk on
+  purpose.
+
+A tree on a gentle slope is not flagged, because its trunk ring touches the ground. Models whose path contains a word
+from **Skip models with** are never reported. The default list is critter, bird, butterfl, firefl, banner, lantern,
+chain, hanging, torch, lights/, cloud, smoke, fog, spell, _fx and sky: things that hang or fly on purpose.
+
+**Fixes.** Each row has **Jump** (camera to the object, which is selected), **Fix** (the default fix; the arrow
+offers the others) and **Ignore**. **Fix all shown** applies the default fix to every listed row in one undo step.
+**Select all shown** selects the listed objects.
+- **Rest**: moves the object down (or up) until its lowest gap is 0. Rotation and scale are kept. This is the default
+  for Floating.
+- **Settle**: lowers the object until its largest gap is gone. Points on the other side sink, and the row reports by
+  how much. This is the default for Partly floating.
+- **Align to terrain**: fits a plane through the support under the footprint, by least squares. Small objects use a
+  ring of radius 1.5 yd instead. The object's up axis is tilted to that plane, keeping its heading, and the object
+  is then rested. The tilt is clamped to **Align: max tilt** (default 30 deg).
+  - **Align: upright** decides whether objects keep upright. The default is "Plants upright (by model name)": paths
+    containing tree, bush, plant, shrub, flower, fern, grass, palm, vine, reed, cactus, mushroom, lamp or torch stay
+    upright, while rocks, crates, fences and buildings tilt.
+  - The Fix menu also has "Align, keep upright" and "Align, tilt (even plants)" to override the rule per click.
+
+The same Rest and Align are in object mode for the selection, as one undo step each:
+- **Rest selection** / Edit > "Rest on ground (Map Check)" / **Shift+Page Down**;
+- **Align selection** / Edit > "Align to terrain (Map Check)" / **Ctrl+Page Down**.
+
+Both are also in the object tool's context menu.
+
+**Ignore list.** **Ignore** writes the finding to `<project>/everwood/mapcheck_ignore.json`:
+
+```json
+{"version":1,"ignored":[{"map":0,"uid":8388608,"model":"world/.../crategrain01.m2","kind":"floating"}]}
+```
+
+An entry is keyed by map, uid, model path (case and slashes normalised) and kind, so a reused uid with another model
+is not hidden. Ignored rows are hidden unless **Show ignored** is ticked. **Un-ignore** (on a row, or for the selected
+rows) removes the entries. The file is read when the map opens.
+
+**Objects follow the ground.** This checkbox is in the panel and next to the snap boxes of the Raise / Lower and
+Flatten / Blur tools; all copies stay in sync, and the setting is saved. It is **on by default**. It only moves
+objects that were resting before the stroke, it moves them only vertically, by exactly as much as the ground under
+their base moved, and the moves join the stroke's own undo step. Floating, buried, WMO-supported and M2-stacked
+objects stay where they are. When it is on, it replaces Noggit's origin-only "Snap M2/WMO objects" for those tools;
+the two snap boxes still choose whether M2s and/or WMOs follow. When it is off, the stock snap runs as before.
+- **How it works.** The first time a stroke reaches an object, its base is evaluated with full support. It is
+  "resting" if a sample touches and stands on terrain or voxel ground. Its gap to the terrain / voxel ground is
+  remembered, and after each dab the object moves by the change. The cache is dropped when the stroke's action ends,
+  so a stroke costs one footprint per object under the brush and nothing per frame.
+- **Covered:** Raise / Lower (all brush types, the image stamp included), Flatten, Blur, and the Everwood voxel tools
+  (dig, build, smooth, flatten, level, bridge, ramp; not paint).
+- **Not covered:** vertex-selection edits, the brush stack, the node editor, scripts, and edits by Noggit Mods.
+
+**Smoke commands** (`EverwoodSmoke.cpp`):
+- panel: `mapcheck_show`, `mapcheck_tiles`, `mapcheck_set`, `mapcheck_run`, `mapcheck_report`, `mapcheck_panel_shot`;
+- results and fixes: `expect_mapcheck count|contains|lacks|value|fraction|ignored`, `mapcheck_fix`, `mapcheck_ignore`,
+  `mapcheck_show_ignored`, `mapcheck_select_shown`, `mapcheck_rest_selection` / `mapcheck_align_selection`;
+- objects: `place_model <m2> x y <z|g+-d|v+-d> [yaw] [scale]`, `name`, `move_model`, `model_info <uid> [v]`,
+  `expect_rest|expect_settled|expect_support|expect_tilt|expect_model_z`;
+- terrain: `sculpt x y r delta`, `follow_ground 0|1`, `expect_follow_moves`, `terrain_plane`, `terrain_step`,
+  `terrain_at`, `vedit`.
+
+**For later check types** (e.g. WMO overlap): add an id to `MapCheck::checkTypes()`, a `Kind` value with a name in
+`kindId` / `kindLabel`, and produce `Finding`s in the per-tile pass marked in `MapCheckPanel::processTile`. The list,
+Jump, Ignore (keyed by kind name) and the smoke commands then work unchanged.
+
 ## Credits
 
 The voxel field, the terrain seed and the brushes are ported from the Everwood game client's open crates
@@ -340,3 +454,104 @@ Fairbanks (Apache-2.0 / MIT).
 в Everwood Mode: поле масштаба, мышь и клавиши, гизмо, мультивыделение, редактор нод и скрипты; диапазон от 0.1 до 20,
 хранится round(масштаб x 1024), только равномерный; undo и redo работают. Вне Everwood Mode эти элементы масштаб WMO
 не трогают.
+
+## Map Check (проверка висящих объектов)
+
+**Assist > Map Check (floating objects)...** открывает панель Map Check: док, по умолчанию плавающий. Панель находит
+M2 и WMO, основание которых ни на что не опирается, и исправляет их обычным путём undo. Каждое исправление помечает
+тайлы изменёнными, Ctrl+Z его отменяет.
+
+**Тайлы.** Сетка 64x64 показывает тайлы карты; несуществующие тайлы серые. Щелчок или протяжка выделяет тайлы;
+первая задетая клетка решает, выделять или снимать. Кнопки: **Current tile**, **Loaded tiles**, **All tiles**,
+**Clear**; число выбранных тайлов показано под сеткой. **Run check** проходит выбранные тайлы, ближние к камере
+первыми. Незагруженные тайлы грузятся в фоне, не больше 4 одновременно, с индикатором и кнопкой **Cancel**. После
+проверки тайл выгружается, как это делает сам Noggit с дальними тайлами. Тайл, изменённый исправлением, остаётся
+загруженным до сохранения. Каждый объект проверяется один раз, на тайле, где стоит его позиция.
+
+Сама проверка тайлы не меняет. Если после проверки тайлы помечены изменёнными, это штатный Noggit: когда на двух
+загруженных тайлах есть объекты с одинаковым uid, он даёт одному из них новый uid и помечает тайл изменённым (в логе
+«UID ... is already in use»). Проверка грузит много тайлов сразу, поэтому встречает такие дубли чаще, чем полёт по
+карте. Эти тайлы остаются загруженными, как любой изменённый тайл; сохраните их, чтобы новые uid остались.
+
+**Скорость** (карта Everwood 0, сборка RelWithDebInfo): 2 загруженных тайла с 851 объектом проверяются меньше чем за
+1 с. 36 тайлов с 11 717 объектами занимают 40 с при холодном диске. 97 тайлов с 40 041 объектом занимают 15 с. Вся
+карта, 741 тайл с 229 756 объектами, занимает 870 с. Редактор во время проверки остаётся отзывчивым: проверка идёт
+кусками по 30 мс.
+
+**Основание.** У M2 берутся все вершины с трансформацией экземпляра (позиция, поворот, масштаб). Основание — слой
+геометрии над самой нижней вершиной:
+- растения: 5% высоты, но от 0,3 до 0,6 ярда; так у дерева берётся кольцо ствола, а не крона;
+- остальное: 25% высоты, от 0,4 до 3 ярдов.
+
+Самая нижняя вершина этого слоя в каждой клетке сетки 5x5 становится точкой основания. У WMO лучи идут вверх из-под
+коробки по сетке 7x7 (15x15, если попало меньше 3 лучей). Первое попадание — низ WMO, слой от 0,5 до 4 ярдов. WMO
+больше 256 ярдов не проверяются.
+
+**Опора.** Опора под точкой — самое высокое из:
+- ландшафта ADT, по точной высоте треугольника под точкой (в дырах ландшафта нет);
+- воксельной земли Everwood там, где столбец правился (там она заменяет ландшафт);
+- геометрии WMO (полы, мосты, крыши);
+- других M2 (ящики, столы, камни). Растения никого не держат.
+
+Поверхность WMO или M2 засчитывается, только если она не выше точки больше чем на 1 ярд. Поверхность жидкости
+держит точки основания от уровня воды до 3 ярдов под ним, поэтому кувшинки, лодки и причалы плавают. Внутри
+закрытой группы WMO, где под точкой есть пол, ландшафт не учитывается: пол погреба под землёй всё равно пол. Точка,
+под которой нет вообще ничего (дыра ADT без WMO под ней, например дверь погреба), в подсчёт не входит.
+
+**Проверки.** Зазор = высота точки минус высота опоры.
+- **Floating** (висит): ни одна точка не ближе порога (по умолчанию **0,3 ярда**) к опоре. Значение —
+  наименьший зазор (высота висения) или «no ground».
+- **Partly floating** (частично висит): часть точек касается, но не меньше заданной доли (по умолчанию **20%**)
+  висит выше порога (у растений порог вдвое больше). Нужно хотя бы 3 точки с опорой. Значение — доля и самый
+  большой зазор.
+- **Buried** (закопан): все точки ниже опоры больше чем на **2 ярда**. По умолчанию проверка выключена: многие
+  камни утоплены нарочно.
+
+Дерево на пологом склоне не попадает в список: кольцо ствола касается земли. Модели, в пути которых есть слово из
+**Skip models with**, не показываются никогда. По умолчанию это critter, bird, butterfl, firefl, banner, lantern,
+chain, hanging, torch, lights/, cloud, smoke, fog, spell, _fx и sky: всё, что висит или летает нарочно.
+
+**Исправления.** В строке: **Jump** (камера к объекту, объект выделяется), **Fix** (исправление по умолчанию;
+стрелка открывает остальные) и **Ignore**. **Fix all shown** исправляет все строки списка одним шагом undo.
+**Select all shown** выделяет объекты списка.
+- **Rest**: опускает (или поднимает) объект, пока наименьший зазор не станет 0. Поворот и масштаб не меняются.
+  Это исправление по умолчанию для Floating.
+- **Settle**: опускает объект, пока не исчезнет самый большой зазор. Другая сторона уходит в землю, и строка пишет,
+  насколько. Это исправление по умолчанию для Partly floating.
+- **Align to terrain**: строит плоскость по опоре под основанием методом наименьших квадратов (у мелких объектов —
+  по кольцу радиусом 1,5 ярда). Ось «вверх» объекта наклоняется к этой плоскости с сохранением направления, затем
+  объект опускается на опору. Наклон не больше **Align: max tilt** (по умолчанию 30°).
+  - **Align: upright** решает, остаётся ли объект прямым. По умолчанию «Plants upright (by model name)»: если в пути
+    есть tree, bush, plant, shrub, flower, fern, grass, palm, vine, reed, cactus, mushroom, lamp или torch, объект
+    остаётся прямым, а камни, ящики, заборы и здания наклоняются.
+  - В меню Fix есть «Align, keep upright» и «Align, tilt (even plants)», чтобы переопределить правило для одного щелчка.
+
+Те же Rest и Align есть в режиме объектов для выделения, каждое одним шагом undo:
+- **Rest selection** / Edit > «Rest on ground (Map Check)» / **Shift+Page Down**;
+- **Align selection** / Edit > «Align to terrain (Map Check)» / **Ctrl+Page Down**.
+
+Оба есть и в контекстном меню инструмента объектов.
+
+**Список игнорирования.** **Ignore** записывает находку в `<проект>/everwood/mapcheck_ignore.json`. Запись задаётся
+картой, uid, путём модели (без учёта регистра и вида слэшей) и видом проверки, так что тот же uid с другой моделью не
+скрывается. Игнорируемые строки скрыты, пока не включено **Show ignored**. **Un-ignore** (в строке или для выделенных
+строк) удаляет записи. Файл читается при открытии карты.
+
+**Объекты следуют за землёй.** Галочка **Objects follow the ground** есть в панели и рядом с галочками привязки
+инструментов Raise / Lower и Flatten / Blur; все копии синхронны, настройка сохраняется. По умолчанию она
+**включена**. Она двигает только объекты, которые стояли на земле до мазка, и только по вертикали, ровно на столько,
+на сколько сдвинулась земля под их основанием. Сдвиги входят в тот же шаг undo, что и мазок. Висящие, закопанные,
+стоящие на WMO или на других M2 объекты остаются на месте. Когда галочка включена, она заменяет для этих инструментов
+штатную привязку Noggit «Snap M2/WMO objects», которая смотрит только на точку начала координат объекта; две галочки
+привязки по-прежнему решают, следуют ли M2 и/или WMO. Когда галочка выключена, работает штатная привязка, как раньше.
+- **Как это работает.** Когда мазок впервые доходит до объекта, его основание проверяется с полной опорой. Объект
+  «стоит», если точка основания касается ландшафта или воксельной земли. Его зазор до ландшафта / воксельной земли
+  запоминается, и после каждого мазка объект сдвигается на изменение. Кэш сбрасывается в конце действия мазка, так
+  что мазок стоит одного расчёта основания на объект под кистью и ничего за кадр.
+- **Покрыто:** Raise / Lower (все кисти, включая штамп-картинку), Flatten, Blur и воксельные инструменты Everwood
+  (копать, насыпать, сглаживать, выравнивать, level, мост, рампа; не покраска).
+- **Не покрыто:** правки выделенных вершин, стек кистей, редактор нод, скрипты и правки модов Noggit.
+
+**Для будущих проверок** (например, пересечения WMO): id в `MapCheck::checkTypes()`, значение `Kind` с именем в
+`kindId` / `kindLabel` и находки `Finding` в проходе по тайлу, отмеченном в `MapCheckPanel::processTile`. Список,
+Jump, Ignore (по имени вида) и смоук-команды работают без изменений.

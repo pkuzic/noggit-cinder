@@ -13,6 +13,8 @@
 #include <noggit/World.h>
 #include <noggit/World.inl>
 #include <noggit/Log.h>
+#include <noggit/everwood/MapCheck.hpp>
+#include <limits>
 #include <noggit/everwood/PaintPalette.hpp>
 #include <noggit/everwood/VoxelPaint3.hpp>
 #include <noggit/ui/CurrentTexture.h>
@@ -271,9 +273,14 @@ namespace Noggit
                                             , Noggit::Project::CurrentProject::get()->ProjectPath
                                             , world->basename
                                             , uint16_t(world->getMapID()));
+    // Map Check and follow-ground read the voxel ground through this registration.
+    MapCheck::setActiveLayer(world, _layer.get());
   }
 
-  EverwoodTool::~EverwoodTool() = default;
+  EverwoodTool::~EverwoodTool()
+  {
+    MapCheck::releaseActiveLayer(_layer.get());
+  }
 
   char const* EverwoodTool::name() const
   {
@@ -1208,7 +1215,33 @@ namespace Noggit
       }
     }
     std::vector<Edit> const& edits = spraying ? sprayed : editsIn;
+
+    // Map Check "objects follow the ground": objects resting on the ground the edits reshape move with it (one pass
+    // around the whole batch, in the stroke's undo step).
+    glm::vec3 lo(std::numeric_limits<float>::max()), hi(std::numeric_limits<float>::lowest());
     for (Edit const& e : edits)
+      if (e.mode != MODE_PAINT3)
+      {
+        lo = glm::min(lo, glm::vec3(e.pos[0], e.pos[1], e.pos[2]) - glm::vec3(e.radius));
+        hi = glm::max(hi, glm::vec3(e.pos[0], e.pos[1], e.pos[2]) + glm::vec3(e.radius));
+      }
+    auto apply = [&]
+    {
+      for (Edit const& e : edits)
+        commitOne(e);
+    };
+    if (hi.x >= lo.x && NOGGIT_CUR_ACTION)
+    {
+      glm::vec3 const c = (lo + hi) * 0.5f;
+      float const r = 0.5f * glm::length(glm::vec2(hi.x - lo.x, hi.y - lo.y)) + 1.f;
+      MapCheck::followGroundEdit(mapView()->getWorld(), _layer.get(), wowToNoggit(c), r, true, true, apply);
+    }
+    else
+      apply();
+  }
+
+  void EverwoodTool::commitOne(Edit const& e)
+  {
     {
       if (e.mode == MODE_PAINT3 && _strokeHeld)
       {
@@ -1216,7 +1249,7 @@ namespace Noggit
         if (paintRefused(e, &why))
         {
           setHint(why);
-          continue;
+          return;
         }
         // A paint stroke opens its undo step with its first dab: a stroke of refused dabs leaves none.
         if (!_actionOpen)

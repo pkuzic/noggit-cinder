@@ -4,6 +4,8 @@
 #include <noggit/ui/FontNoggit.hpp>
 #include <noggit/ui/tools/UiCommon/ExtendedSlider.hpp>
 #include <noggit/World.h>
+#include <noggit/everwood/MapCheck.hpp>
+#include <noggit/ui/MapCheckPanel.hpp>
 
 #include <util/qt/overload.hpp>
 
@@ -133,6 +135,8 @@ namespace Noggit
       settings_layout->addWidget(_speed_slider);
       settings_layout->addWidget(_snap_m2_objects_chkbox);
       settings_layout->addWidget(_snap_wmo_objects_chkbox);
+      // Everwood Map Check: resting objects follow the ground (the snap boxes above choose which kinds).
+      settings_layout->addWidget(Noggit::Ui::makeFollowGroundCheckBox(this));
 
       layout->addWidget(settings_group);
 
@@ -277,6 +281,25 @@ namespace Noggit
 
     void flatten_blur_tool::flatten (World* world, glm::vec3 const& cursor_pos, float dt)
     {
+      if (MapCheck::followGroundEnabled())
+      {
+        // Everwood Map Check: objects resting on the ground move with it, the rest stay (EVERWOOD-MODE.md).
+        MapCheck::followGroundEdit(world, MapCheck::activeLayer(world), cursor_pos, _radius_slider->value()
+                                   , _snap_m2_objects_chkbox->isChecked(), _snap_wmo_objects_chkbox->isChecked(), [&]
+        {
+          world->flattenTerrain ( cursor_pos
+                                , 1.f - pow (0.5f, dt *_speed_slider->value())
+                                , _radius_slider->value()
+                                , _flatten_type
+                                , _flatten_mode
+                                , use_ref_pos() ? _lock_pos : cursor_pos
+                                , math::degrees (angled_mode() ? _angle : 0.0f)
+                                , math::degrees (angled_mode() ? _orientation : 0.0f)
+                                );
+        });
+        return;
+      }
+
       // TODO : objects snapping may be optimized by reusing the flatten code for objects instead of ray intersection for ground distance
       // store the ground height diff at center of all objects hit before editing it
       std::vector<std::pair<SceneObject*, float>> objects_ground_distance = world->getObjectsGroundDistance(cursor_pos, _radius_slider->value()
@@ -304,6 +327,21 @@ namespace Noggit
 
     void flatten_blur_tool::blur (World* world, glm::vec3 const& cursor_pos, float dt)
     {
+      if (MapCheck::followGroundEnabled())
+      {
+        MapCheck::followGroundEdit(world, MapCheck::activeLayer(world), cursor_pos, _radius_slider->value()
+                                   , _snap_m2_objects_chkbox->isChecked(), _snap_wmo_objects_chkbox->isChecked(), [&]
+        {
+          world->blurTerrain ( cursor_pos
+                             , 1.f - pow (0.5f, dt * _speed_slider->value())
+                             , _radius_slider->value()
+                             , _flatten_type
+                             , _flatten_mode
+                             );
+        });
+        return;
+      }
+
       // store the ground height diff at center of all objects hit before editing it
       std::vector<std::pair<SceneObject*, float>> objects_ground_distance = world->getObjectsGroundDistance(cursor_pos, _radius_slider->value()
           , _snap_wmo_objects_chkbox->isChecked(), _snap_m2_objects_chkbox->isChecked());

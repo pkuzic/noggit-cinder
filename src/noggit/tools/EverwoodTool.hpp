@@ -187,6 +187,7 @@ namespace Noggit
     void beginStroke(Everwood::AimHit const& hit);
     void endStroke();
     void commit(std::vector<Edit> const& edits);
+    void commitOne(Edit const& e);
     void openAction(int modality);
 
     struct BridgeSpec

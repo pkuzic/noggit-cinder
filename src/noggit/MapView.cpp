@@ -74,6 +74,7 @@
 #include <noggit/tools/MinimapTool.hpp>
 #include <noggit/tools/StampTool.hpp>
 #include <noggit/tools/EverwoodTool.hpp>
+#include <noggit/ui/MapCheckPanel.hpp>
 #include <noggit/project/CurrentProject.hpp>
 #include <noggit/tools/LightTool.hpp>
 #include <noggit/tools/ScriptingTool.hpp>
@@ -1002,6 +1003,22 @@ void MapView::setupEditMenu()
 
               });
 
+  // Everwood Map Check: the base rests on the ground / floor (not just the origin), or tilts to it first.
+  ADD_ACTION (edit_menu, "Rest on ground (Map Check)", QKeySequence(Qt::SHIFT | Qt::Key_PageDown),
+              [this] {
+                if (terrainMode != editing_mode::object)
+                  return;
+                if (auto* panel = Noggit::Ui::MapCheckPanel::current())
+                  panel->restSelection();
+              });
+  ADD_ACTION (edit_menu, "Align to terrain (Map Check)", QKeySequence(Qt::CTRL | Qt::Key_PageDown),
+              [this] {
+                if (terrainMode != editing_mode::object)
+                  return;
+                if (auto* panel = Noggit::Ui::MapCheckPanel::current())
+                  panel->alignSelection();
+              });
+
   edit_menu->addSeparator();
   edit_menu->addAction(createTextSeparator("Options"));
   edit_menu->addSeparator();
@@ -1058,6 +1075,34 @@ void MapView::setupAssistMenu()
       window->show();
     }
   );
+
+  // Everwood Map Check: floating / partly floating / buried objects on the picked tiles (EVERWOOD-MODE.md).
+  assist_menu->addSeparator();
+  assist_menu->addAction(createTextSeparator("Map Check"));
+  assist_menu->addSeparator();
+  {
+    auto* dock = new QDockWidget("Map Check", this);
+    dock->setObjectName("everwood_map_check");
+    dock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable | QDockWidget::DockWidgetClosable);
+    dock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
+    auto* scroll = new QScrollArea(dock);
+    scroll->setWidgetResizable(true);
+    scroll->setWidget(new Noggit::Ui::MapCheckPanel(this, scroll));
+    dock->setWidget(scroll);
+    _main_window->addDockWidget(Qt::RightDockWidgetArea, dock);
+    dock->setFloating(true);
+    dock->resize(620, 940);
+    dock->hide();
+    connect(this, &QObject::destroyed, dock, &QObject::deleteLater);
+    ADD_ACTION_NS ( assist_menu
+    , "Map Check (floating objects)..."
+    , [dock]
+      {
+        dock->show();
+        dock->raise();
+      }
+    );
+  }
 
   auto cleanup_menu (assist_menu->addMenu ("Clean up"));
 

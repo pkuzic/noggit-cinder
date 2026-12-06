@@ -10,6 +10,11 @@
 #include <noggit/ActionManager.hpp>
 #include <noggit/WMOInstance.h>
 #include <noggit/everwood/EverwoodLayer.hpp>
+#include <noggit/everwood/MapCheck.hpp>
+#include <noggit/ui/MapCheckPanel.hpp>
+#include <noggit/ModelInstance.h>
+#include <noggit/Model.h>
+#include <noggit/MapTile.h>
 #include <noggit/everwood/VoxelField.hpp>
 #include <noggit/tools/EverwoodTool.hpp>
 #include <noggit/tools/TexturingTool.hpp>
@@ -53,6 +58,7 @@
 #include <QtWidgets/QMessageBox>
 namespace Noggit::Everwood { std::string profileText(bool reset); bool profileGet(char const* name, long& n, double& ms); }
 #include <QtWidgets/QDialog>
+#include <QtWidgets/QDockWidget>
 #include <QtWidgets/QInputDialog>
 
 #include <algorithm>
@@ -238,6 +244,34 @@ namespace Noggit::Everwood
         }
         _modlog_wait = false;
         expect(hit, "mod " + _modlog_id + " logged '" + _modlog_text + "'");
+      }
+
+      if (_mapcheckWait)
+      {
+        // mapcheck_run: the scan runs on the panel's timer; the script goes on when it is done (or FAIL at the deadline)
+        auto* p = Noggit::Ui::MapCheckPanel::current();
+        if (p && p->scanning() && clock::now() < _mapcheckDeadline)
+        {
+          _busy = false;
+          return;
+        }
+        _mapcheckWait = false;
+        if (!p || p->scanning())
+        {
+          if (p)
+          {
+            p->cancelScan();
+            report("mapcheck: " + p->summary().toStdString());
+          }
+          expect(false, "mapcheck_run finished in time");
+        }
+        else
+        {
+          report("mapcheck: " + p->summary().toStdString());
+          char b[160];
+          std::snprintf(b, sizeof b, "mapcheck perf: %d tiles, %d objects in %.2f s", p->lastScanTiles(), p->lastScanObjects(), p->lastScanSeconds());
+          report(b);
+        }
       }
 
       if (_next >= _lines.size())
@@ -1498,6 +1532,7 @@ namespace Noggit::Everwood
         wmo->wmo->wait_until_loaded();
         wmo->wmo->waitForChildrenLoaded();
         wmo->recalcExtents();
+        _lastUid = wmo->uid;
         report("placed wmo uid " + std::to_string(wmo->uid));
       }
       else if (cmd == "wmo_select")
@@ -1558,6 +1593,15 @@ namespace Noggit::Everwood
         _view->_camera.pitch(math::degrees(std::atan2(height, dist) * 57.29578f));
         _view->_camera_moved_since_last_draw = true;
       }
+      else if (cmd.startsWith("mapcheck_") || cmd.startsWith("expect_mapcheck") || cmd == "place_model" || cmd == "move_model"
+               || cmd == "sculpt" || cmd == "follow_ground" || cmd == "terrain_plane" || cmd == "terrain_step"
+               || cmd == "model_info" || cmd == "expect_tilt" || cmd == "expect_rest" || cmd == "expect_model_z"
+               || cmd == "objects_list" || cmd == "select_model" || cmd == "camera_model" || cmd == "expect_follow_moves"
+               || cmd == "terrain_at" || cmd == "vedit" || cmd == "name" || cmd == "expect_settled" || cmd == "expect_support"
+               || cmd == "model_mark" || cmd == "expect_model_dz" || cmd == "tiles_loaded")
+      {
+        runMapCheck(cmd, a, line);
+      }
       else if (cmd == "panel_shot")
       {
         QPixmap const pixmap = _window->grab();
@@ -1568,6 +1612,548 @@ namespace Noggit::Everwood
         return false;
       }
       return true;
+    }
+
+
+    // ---- Everwood Map Check (EVERWOOD-MODE.md "Map Check")
+    Noggit::Ui::MapCheckPanel* mapCheckPanel()
+    {
+      auto* p = Noggit::Ui::MapCheckPanel::current();
+      if (!p)
+      {
+        report("FAIL no Map Check panel");
+        finish(8);
+      }
+      return p;
+    }
+
+    std::uint32_t uidArg(QString const& s) const
+    {
+      if (s == "last")
+        return _lastUid;
+      auto const it = _names.find(s);
+      return it != _names.end() ? it->second : s.toUInt();
+    }
+
+    // <number> | g[+-d] (terrain under x y, plus d) | v[+-d] (the visible voxel surface, plus d)
+    float heightArg(QString const& tok, float wx, float wy)
+    {
+      if (tok.isEmpty() || !(tok[0] == 'g' || tok[0] == 'v'))
+        return tok.toFloat();
+      float const off = tok.size() > 1 ? tok.mid(1).toFloat() : 0.f;
+      World* world = _view->getWorld();
+      glm::vec3 const n = Noggit::Everwood::wowToNoggit(glm::vec3(wx, wy, 0.f));
+      if (tok[0] == 'v')
+      {
+        if (auto* layer = Noggit::MapCheck::activeLayer(world))
+        {
+          auto const probe = layer->groundProbe(wx, wy, 900.f, 2000.f);
+          if (probe.edited && probe.z)
+            return *probe.z + off;
+        }
+      }
+      Noggit::MapCheck::SupportContext ctx(world, nullptr);
+      return ctx.terrainHeight(n.x, n.z).value_or(0.f) + off;
+    }
+
+    SceneObject* objectArg(QString const& s)
+    {
+      SceneObject* obj = _view->getWorld()->getObjectInstance(uidArg(s));
+      if (!obj)
+        expect(false, "object " + s.toStdString() + " (" + std::to_string(uidArg(s)) + ") exists");
+      return obj;
+    }
+
+    void beginObjectAction()
+    {
+      if (NOGGIT_CUR_ACTION)
+        NOGGIT_ACTION_MGR->endAction();
+      NOGGIT_ACTION_MGR->beginAction(_view, Noggit::ActionFlags::eOBJECTS_TRANSFORMED);
+    }
+
+    std::string findingText(Noggit::MapCheck::Finding const& f, bool ignored)
+    {
+      glm::vec3 const w = Noggit::Everwood::noggitToWow(f.pos);
+      char b[512];
+      std::snprintf(b, sizeof b, "finding %s uid %u %s tile %d_%d wow %.1f %.1f %.1f value %.3f fraction %.2f%s | %s",
+                    Noggit::MapCheck::kindId(f.kind), f.uid, f.model.c_str(), f.tileX, f.tileZ, w.x, w.y, w.z, f.value, f.fraction,
+                    ignored ? " [ignored]" : "", f.detail.c_str());
+      return b;
+    }
+
+    void runMapCheck(QString const& cmd, QStringList const& a, QString const& line)
+    {
+      auto f = [&](int i) { return a.value(i).toFloat(); };
+      World* world = _view->getWorld();
+      namespace MC = Noggit::MapCheck;
+
+      if (cmd == "mapcheck_show")
+      {
+        // the dock, floating at the right of the window, without taking the focus
+        auto* p = mapCheckPanel();
+        QWidget* w = p;
+        while (w && !qobject_cast<QDockWidget*>(w))
+          w = w->parentWidget();
+        if (auto* dock = qobject_cast<QDockWidget*>(w))
+        {
+          dock->setAttribute(Qt::WA_ShowWithoutActivating, true);
+          dock->setFloating(true);
+          dock->resize(640, std::max(600, _height));
+          dock->move(_left + std::max(0, _width - 660), _top + 10);
+          dock->show();
+          report("map check panel shown");
+        }
+        else
+          expect(false, "map check dock found");
+      }
+      else if (cmd == "mapcheck_panel_shot")
+      {
+        auto* p = mapCheckPanel();
+        QWidget* w = p;
+        while (w && !qobject_cast<QDockWidget*>(w))
+          w = w->parentWidget();
+        QApplication::processEvents();
+        QPixmap const pix = (w ? w : p)->grab();
+        QString const path = line.mid(cmd.size() + 1).trimmed();
+        expect(!pix.isNull() && pix.save(path), "map check panel screenshot " + path.toStdString());
+      }
+      else if (cmd == "mapcheck_tiles")
+      {
+        // mapcheck_tiles current|loaded|all|clear | <x>_<z> ... (added to the selection)
+        auto* p = mapCheckPanel();
+        for (int i = 1; i < a.size(); ++i)
+        {
+          QString const t = a.value(i);
+          if (t.contains('_'))
+            p->setTileSelected(t.section('_', 0, 0).toInt(), t.section('_', 1, 1).toInt(), true);
+          else
+            p->selectTiles(t);
+        }
+        report("map check tiles selected: " + std::to_string(p->selectedTileCount()));
+      }
+      else if (cmd == "expect_mapcheck_tiles")
+      {
+        expect(mapCheckPanel()->selectedTileCount() == a.value(1).toInt(), "map check tiles " + std::to_string(mapCheckPanel()->selectedTileCount()) + " vs " + a.value(1).toStdString());
+      }
+      else if (cmd == "mapcheck_set")
+      {
+        // mapcheck_set <tolerance|partial|buried|maxtilt|upright|floating|partly|buried_on|m2|wmo> <value>
+        expect(mapCheckPanel()->setOption(a.value(1), a.value(2)), "map check option " + a.value(1).toStdString() + " = " + a.value(2).toStdString());
+      }
+      else if (cmd == "mapcheck_run")
+      {
+        // mapcheck_run [timeout s]: Run check, the script waits for it
+        auto* p = mapCheckPanel();
+        p->runScan();
+        _mapcheckWait = true;
+        _mapcheckDeadline = clock::now() + std::chrono::seconds(a.size() > 1 ? a.value(1).toInt() : 300);
+      }
+      else if (cmd == "mapcheck_cancel")
+      {
+        mapCheckPanel()->cancelScan();
+      }
+      else if (cmd == "mapcheck_report")
+      {
+        auto* p = mapCheckPanel();
+        report("map check: " + std::to_string(p->findings().size()) + " findings, " + std::to_string(p->shownCount()) + " shown, ignore list "
+               + std::to_string(p->ignoreCount()) + " (" + p->ignorePath() + ")");
+        for (auto const& fd : p->findings())
+          report("  " + findingText(fd, p->isIgnored(fd)));
+      }
+      else if (cmd == "expect_mapcheck")
+      {
+        // expect_mapcheck count <n|>n|<n>  |  contains <uid|last> [kind]  |  lacks <uid|last> [kind]  |  ignored <uid|last> 0|1
+        auto* p = mapCheckPanel();
+        QString const what = a.value(1);
+        if (what == "count")
+        {
+          int const n = p->shownCount();
+          QString const t = a.value(2);
+          int const want = t.mid(t.startsWith('>') || t.startsWith('<') ? 1 : 0).toInt();
+          bool const ok = t.startsWith('>') ? n > want : t.startsWith('<') ? n < want : n == want;
+          expect(ok, "map check shown findings " + std::to_string(n) + " vs " + t.toStdString());
+        }
+        else
+        {
+          std::uint32_t const uid = uidArg(a.value(2));
+          QString const kind = a.value(3);
+          Noggit::MapCheck::Finding const* hit = nullptr;
+          for (auto const& fd : p->findings())
+            if (fd.uid == uid && (kind.isEmpty() || kind == MC::kindId(fd.kind)))
+              hit = &fd;
+          if (what == "contains")
+            expect(hit != nullptr, "map check reports uid " + std::to_string(uid) + (kind.isEmpty() ? "" : " as " + kind.toStdString())
+                   + (hit ? ": " + findingText(*hit, p->isIgnored(*hit)) : std::string()));
+          else if (what == "lacks")
+            expect(hit == nullptr, "map check does not report uid " + std::to_string(uid) + (kind.isEmpty() ? "" : " as " + kind.toStdString())
+                   + (hit ? ": " + findingText(*hit, p->isIgnored(*hit)) : std::string()));
+          else if (what == "value")
+          {
+            // expect_mapcheck value <uid|last> <kind> <value> <tol>
+            expect(hit && std::fabs(hit->value - a.value(4).toFloat()) <= a.value(5).toFloat(),
+                   "map check value of " + std::to_string(uid) + " " + (hit ? std::to_string(hit->value) : std::string("(no finding)"))
+                   + " = " + a.value(4).toStdString() + " +- " + a.value(5).toStdString());
+          }
+          else if (what == "fraction")
+          {
+            // expect_mapcheck fraction <uid|last> <kind> <min> <max>
+            expect(hit && hit->fraction >= a.value(4).toFloat() && hit->fraction <= a.value(5).toFloat(),
+                   "map check unsupported fraction of " + std::to_string(uid) + " " + (hit ? std::to_string(hit->fraction) : std::string("(no finding)"))
+                   + " in [" + a.value(4).toStdString() + ", " + a.value(5).toStdString() + "]");
+          }
+          else if (what == "ignored")
+          {
+            bool const want = a.value(3).toInt() != 0;
+            bool is = false;
+            for (auto const& fd : p->findings())
+              if (fd.uid == uid)
+                is = p->isIgnored(fd);
+            expect(is == want, "map check uid " + std::to_string(uid) + (want ? " is ignored" : " is not ignored"));
+          }
+          else
+            expect(false, "expect_mapcheck: unknown " + what.toStdString());
+        }
+      }
+      else if (cmd == "mapcheck_fix")
+      {
+        // mapcheck_fix <uid|last|all> [rest|settle|align|upright|tilt]
+        auto* p = mapCheckPanel();
+        if (a.value(1) == "all")
+        {
+          report("fix all shown: " + std::to_string(p->fixAllShown()) + " fixed");
+          return;
+        }
+        std::uint32_t const uid = uidArg(a.value(1));
+        QString const kind = a.value(2);
+        if (kind == "upright" || kind == "tilt")
+        {
+          SceneObject* obj = objectArg(a.value(1));
+          if (!obj)
+            return;
+          beginObjectAction();
+          MC::SupportContext ctx(world, MC::activeLayer(world));
+          std::string text;
+          MC::alignObject(ctx, obj, MC::globalSettings(), kind == "upright" ? 1 : 0, &text);
+          NOGGIT_ACTION_MGR->endAction();
+          report("align " + kind.toStdString() + ": " + text);
+          return;
+        }
+        int const fix = kind == "rest" ? int(MC::FixKind::Rest) : kind == "settle" ? int(MC::FixKind::Settle) : kind == "align" ? int(MC::FixKind::Align) : -1;
+        std::string text;
+        bool const ok = p->fixUid(uid, fix, &text);
+        report("fix " + std::to_string(uid) + ": " + text);
+        expect(ok, "mapcheck_fix " + std::to_string(uid) + " " + kind.toStdString());
+      }
+      else if (cmd == "mapcheck_ignore")
+      {
+        // mapcheck_ignore <uid|last> [1|0]
+        mapCheckPanel()->ignoreUid(uidArg(a.value(1)), a.size() > 2 ? a.value(2).toInt() != 0 : true);
+        report("ignore list now " + std::to_string(mapCheckPanel()->ignoreCount()) + " entries");
+      }
+      else if (cmd == "mapcheck_show_ignored")
+      {
+        mapCheckPanel()->setShowIgnored(a.value(1).toInt() != 0);
+      }
+      else if (cmd == "mapcheck_jump")
+      {
+        mapCheckPanel()->jumpTo(uidArg(a.value(1)));
+        report("jumped; selected " + std::to_string(world->get_selected_model_count()));
+      }
+      else if (cmd == "mapcheck_select_shown")
+      {
+        report("selected " + std::to_string(mapCheckPanel()->selectAllShown()));
+      }
+      else if (cmd == "mapcheck_rest_selection" || cmd == "mapcheck_align_selection")
+      {
+        int const n = cmd == "mapcheck_rest_selection" ? mapCheckPanel()->restSelection() : mapCheckPanel()->alignSelection();
+        report(cmd.toStdString() + ": " + std::to_string(n));
+      }
+      else if (cmd == "select_model")
+      {
+        world->reset_selection();
+        if (SceneObject* obj = objectArg(a.value(1)))
+          world->add_to_selection(obj);
+      }
+      else if (cmd == "follow_ground")
+      {
+        MC::setFollowGroundEnabled(a.value(1).toInt() != 0);
+        report(std::string("follow ground ") + (MC::followGroundEnabled() ? "on" : "off"));
+      }
+      else if (cmd == "expect_follow_moves")
+      {
+        int const n = _followMoves + MC::takeFollowMoves();   // sculpt keeps its count; voxel edits leave theirs in MapCheck
+        _followMoves = 0;
+        QString const t = a.value(1);
+        int const want = t.mid(t.startsWith('>') ? 1 : 0).toInt();
+        expect(t.startsWith('>') ? n > want : n == want, "follow-ground moves " + std::to_string(n) + " vs " + t.toStdString());
+      }
+      else if (cmd == "place_model")
+      {
+        // place_model <m2 path> <wow x> <wow y> <z|g[+-d]|v[+-d]> [yaw] [scale]: add an M2 (not an undo step); uid = last
+        float const z = heightArg(a.value(4), f(2), f(3));
+        glm::vec3 const pos = Noggit::Everwood::wowToNoggit(glm::vec3(f(2), f(3), z));
+        _view->makeCurrent();
+        OpenGL::context::scoped_setter const _(::gl, _view->context());
+        // '|' in the path stands for a space ("passive|doodads")
+        ModelInstance* mi = world->addM2AndGetInstance(QString(a.value(1)).replace('|', ' ').toStdString(), pos, a.size() > 6 ? f(6) : 1.f
+                                                       , math::degrees::vec3(0.f, a.size() > 5 ? f(5) : 0.f, 0.f), nullptr, true, false);
+        mi->model->wait_until_loaded();
+        mi->model->waitForChildrenLoaded();
+        mi->recalcExtents();
+        _lastUid = mi->uid;
+        MC::Footprint const fp = MC::footprint(mi);
+        char b[400];
+        std::snprintf(b, sizeof b, "placed m2 uid %u %s at wow %.2f %.2f %.2f: base %zu samples, lowest %.2f yd from the origin, base %.2f yd wide, height %.2f%s",
+                      mi->uid, a.value(1).toStdString().c_str(), f(2), f(3), z, fp.samples.size(), fp.valid ? fp.minY - pos.y : 0.f, fp.diameter,
+                      fp.height, mi->model->loading_failed() ? " [MODEL FAILED TO LOAD]" : "");
+        report(b);
+        expect(!mi->model->loading_failed() && fp.valid, "model loaded with a base");
+      }
+      else if (cmd == "move_model")
+      {
+        // move_model <uid|last> <dz> [dx dy] (WoW axes), one undo step
+        SceneObject* obj = objectArg(a.value(1));
+        if (!obj)
+          return;
+        beginObjectAction();
+        world->set_model_pos(obj, obj->pos + glm::vec3(-f(4), f(2), -f(3)));
+        NOGGIT_ACTION_MGR->endAction();
+        report("moved " + std::to_string(obj->uid));
+      }
+      else if (cmd == "model_info" || cmd == "expect_model_z" || cmd == "expect_tilt" || cmd == "expect_rest" || cmd == "expect_settled" || cmd == "expect_support")
+      {
+        SceneObject* obj = objectArg(a.value(1));
+        if (!obj)
+          return;
+        MC::SupportContext ctx(world, MC::activeLayer(world));
+        ctx.gatherAround(obj, 4.f);
+        MC::Footprint const fp = MC::footprint(obj);
+        MC::Evaluation const e = MC::evaluate(ctx, obj, fp, MC::globalSettings());
+        glm::vec3 const w = Noggit::Everwood::noggitToWow(obj->pos);
+        float const tilt = MC::tiltDegrees(obj);
+        char b[400];
+        std::snprintf(b, sizeof b, "model %u wow %.3f %.3f %.3f dir %.2f %.2f %.2f tilt %.2f | samples %d touching %d hanging %d minGap %.3f maxGap %.3f fraction %.2f support %d",
+                      obj->uid, w.x, w.y, w.z, obj->dir.x, obj->dir.y, obj->dir.z, tilt, e.samples, e.touching, e.hanging, e.minGap, e.maxGap, e.fraction, e.restSource);
+        report(b);
+        if (cmd == "model_info" && a.value(2) == "v")
+        {
+          // model_info <uid> v: every base sample with its support (WoW axes)
+          for (auto const& sp : fp.samples)
+          {
+            int src = 0;
+            auto const sup = ctx.support(sp, obj, &src);
+            auto const ter = ctx.terrainHeight(sp.x, sp.z);
+            auto const liq = ctx.liquidHeight(sp.x, sp.z);
+            glm::vec3 const ws = Noggit::Everwood::noggitToWow(sp);
+            char sb[260];
+            std::snprintf(sb, sizeof sb, "  sample %.2f %.2f %.2f support %s (src %d) terrain %s liquid %s", ws.x, ws.y, ws.z,
+                          sup ? std::to_string(*sup).c_str() : "none", src, ter ? std::to_string(*ter).c_str() : "none",
+                          liq ? std::to_string(*liq).c_str() : "none");
+            report(sb);
+          }
+        }
+        if (cmd == "expect_model_z")
+          expect(std::fabs(w.z - f(2)) <= f(3), "model z " + std::to_string(w.z) + " = " + a.value(2).toStdString() + " +- " + a.value(3).toStdString());
+        else if (cmd == "expect_tilt")
+          expect(std::fabs(tilt - f(2)) <= f(3), "model tilt " + std::to_string(tilt) + " = " + a.value(2).toStdString() + " +- " + a.value(3).toStdString());
+        else if (cmd == "expect_settled")
+        {
+          // expect_settled <uid> [tol]: no base point hangs more than tol over its support (other points may be sunk)
+          float const tol = a.size() > 2 ? f(2) : MC::globalSettings().tolerance;
+          expect(e.valid && e.hanging == 0 && e.maxGap <= tol, "model settled (largest gap " + std::to_string(e.maxGap) + ", tol " + std::to_string(tol) + ")");
+        }
+        else if (cmd == "expect_rest")
+        {
+          // the base touches its support and no base point hangs: the lowest gap within tol (default the hover
+          // threshold); sunk points are fine down to the buried depth (tree roots are modelled under the origin)
+          float const tol = a.size() > 2 ? f(2) : MC::globalSettings().tolerance;
+          expect(e.valid && e.touching > 0 && e.hanging == 0 && e.minGap <= tol && e.minGap >= -MC::globalSettings().buriedDepth,
+                 "model rests (min gap " + std::to_string(e.minGap) + ", hanging " + std::to_string(e.hanging) + ", tol " + std::to_string(tol) + ")");
+        }
+        else if (cmd == "expect_support")
+        {
+          // expect_support <uid> <terrain|voxel|wmo|m2|water>: what the base stands on
+          static char const* const names[] = { "none", "terrain", "voxel", "wmo", "m2", "water" };
+          std::string const got = e.restSource >= 0 && e.restSource <= 5 ? names[e.restSource] : "?";
+          expect(got == a.value(2).toStdString(), "model stands on " + got + " (want " + a.value(2).toStdString() + ")");
+        }
+      }
+      else if (cmd == "camera_model")
+      {
+        // camera_model <uid|last> <distance> <height> [side] [base]: camera looking at the object's centre (or at
+        // 1.5 yd over the bottom of its box with "base")
+        SceneObject* obj = objectArg(a.value(1));
+        if (!obj)
+          return;
+        auto const& e = obj->getExtents();
+        glm::vec3 c = (e[0] + e[1]) * 0.5f;
+        if (a.value(5) == "base")
+          c.y = e[0].y + 1.5f;
+        float const dist = f(2), height = f(3), side = f(4);
+        _view->_camera.position = glm::vec3(c.x - side, c.y + height, c.z - dist);
+        _view->_camera.yaw(math::degrees(std::atan2(side, dist) * 57.29578f));
+        _view->_camera.pitch(math::degrees(std::atan2(height, std::sqrt(dist * dist + side * side)) * 57.29578f));
+        _view->_camera_moved_since_last_draw = true;
+      }
+      else if (cmd == "sculpt")
+      {
+        // sculpt <wow x> <wow y> <radius> <delta>: one flat raise / lower dab of Noggit's terrain tool, as one undo step,
+        // through the same follow-ground wrapper the terrain tools use
+        glm::vec3 pos = Noggit::Everwood::wowToNoggit(glm::vec3(f(1), f(2), 0.f));
+        MC::SupportContext ctx(world, nullptr);
+        pos.y = ctx.terrainHeight(pos.x, pos.z).value_or(0.f);
+        _view->makeCurrent();
+        OpenGL::context::scoped_setter const _(::gl, _view->context());
+        if (NOGGIT_CUR_ACTION)
+          NOGGIT_ACTION_MGR->endAction();
+        NOGGIT_ACTION_MGR->beginAction(_view, Noggit::ActionFlags::eCHUNKS_TERRAIN);
+        MC::takeFollowMoves();
+        MC::followGroundEdit(world, MC::activeLayer(world), pos, f(3), true, true, [&]
+        {
+          world->changeTerrain(pos, f(4), f(3), int(eTerrainType_Flat), 0.0f);
+        });
+        int const moves = MC::takeFollowMoves();
+        NOGGIT_ACTION_MGR->endAction();
+        _followMoves = moves;
+        report("sculpt dab, follow-ground moved " + std::to_string(moves) + " object(s)");
+      }
+      else if (cmd == "terrain_plane" || cmd == "terrain_step")
+      {
+        // terrain_plane <wow x> <wow y> <radius> <deg> <heading deg>: the ground within radius becomes a plane through the
+        //   ground at (x, y) rising <deg> towards <heading> (0 = WoW +x, 90 = WoW +y)
+        // terrain_step <wow x> <wow y> <radius> <depth> <heading deg>: the ground within radius on the <heading> side of (x, y)
+        //   is lowered by <depth> (a cliff edge through the point)
+        glm::vec3 const c = Noggit::Everwood::wowToNoggit(glm::vec3(f(1), f(2), 0.f));
+        MC::SupportContext ctx(world, nullptr);
+        float const h0 = ctx.terrainHeight(c.x, c.z).value_or(0.f);
+        float const radius = f(3);
+        float const hd = f(5) * 0.017453292f;
+        // WoW direction (cos, sin) in WoW x/y -> Noggit: x_n = -y_w, z_n = -x_w
+        glm::vec2 const dirN(-std::sin(hd), -std::cos(hd));
+        float const slope = std::tan(f(4) * 0.017453292f);
+        bool const plane = cmd == "terrain_plane";
+        _view->makeCurrent();
+        OpenGL::context::scoped_setter const _(::gl, _view->context());
+        if (NOGGIT_CUR_ACTION)
+          NOGGIT_ACTION_MGR->endAction();
+        NOGGIT_ACTION_MGR->beginAction(_view, Noggit::ActionFlags::eCHUNKS_TERRAIN);
+        int changed = 0;
+        world->for_all_chunks_in_range(glm::vec3(c.x, h0, c.z), radius, [&](MapChunk* chunk)
+        {
+          NOGGIT_CUR_ACTION->registerChunkTerrainChange(chunk);
+          bool any = false;
+          for (int i = 0; i < mapbufsize; ++i)
+          {
+            glm::vec3& v = chunk->mVertices[i];
+            glm::vec2 const d(v.x - c.x, v.z - c.z);
+            if (glm::length(d) > radius)
+              continue;
+            float const along = glm::dot(d, dirN);
+            if (plane)
+              v.y = h0 + along * slope;
+            else if (along > 0.f)
+              v.y -= f(4);
+            else
+              continue;
+            any = true;
+            ++changed;
+          }
+          if (any)
+            chunk->registerChunkUpdate(ChunkUpdateFlags::VERTEX);
+          return any;
+        }, [&](MapChunk* chunk) { world->recalc_norms(chunk); });
+        NOGGIT_ACTION_MGR->endAction();
+        report(cmd.toStdString() + ": " + std::to_string(changed) + " vertices");
+      }
+      else if (cmd == "model_mark" || cmd == "expect_model_dz")
+      {
+        // model_mark <uid>: remember its height; expect_model_dz <uid> <dz> <tol>: it moved dz (WoW z) since the mark
+        SceneObject* obj = objectArg(a.value(1));
+        if (!obj)
+          return;
+        float const z = obj->pos.y;
+        if (cmd == "model_mark")
+        {
+          _marks[uidArg(a.value(1))] = z;
+          report("mark " + std::to_string(obj->uid) + " z " + std::to_string(z));
+        }
+        else
+        {
+          float const dz = z - _marks[uidArg(a.value(1))];
+          expect(std::fabs(dz - f(2)) <= f(3), "model " + std::to_string(obj->uid) + " moved " + std::to_string(dz) + " = " + a.value(2).toStdString() + " +- " + a.value(3).toStdString());
+        }
+      }
+      else if (cmd == "tiles_loaded")
+      {
+        // tiles_loaded: how many tiles are loaded, and how many of them have unsaved changes
+        int n = 0, changed = 0;
+        std::string list;
+        for (MapTile* tile : world->mapIndex.loaded_tiles())
+        {
+          ++n;
+          if (tile->changed.load())
+          {
+            ++changed;
+            if (changed <= 12)
+              list += " " + std::to_string(tile->index.x) + "_" + std::to_string(tile->index.z);
+          }
+        }
+        report("tiles loaded " + std::to_string(n) + ", changed " + std::to_string(changed) + (list.empty() ? "" : ":" + list));
+      }
+      else if (cmd == "name")
+      {
+        // name <label>: the last placed object can be named <label> in later commands
+        _names[a.value(1)] = _lastUid;
+        report("name " + a.value(1).toStdString() + " = uid " + std::to_string(_lastUid));
+      }
+      else if (cmd == "terrain_at")
+      {
+        // terrain_at <wow x> <wow y>: the exact ADT height (and the voxel ground where it is edited)
+        float const t = heightArg("g", f(1), f(2));
+        float const v = heightArg("v", f(1), f(2));
+        report("terrain at " + a.value(1).toStdString() + " " + a.value(2).toStdString() + " = " + std::to_string(t) + ", visible ground " + std::to_string(v));
+      }
+      else if (cmd == "vedit")
+      {
+        // vedit <mode> <wow x> <wow y> <z|g[+-d]> <radius> <strength> <param>: the `edit` command with a terrain-relative z
+        Noggit::Everwood::Voxel::Edit e;
+        e.mode = uint8_t(a.value(1).toInt());
+        e.pos[0] = f(2);
+        e.pos[1] = f(3);
+        e.pos[2] = heightArg(a.value(4), f(2), f(3));
+        e.radius = f(5);
+        e.strength = uint8_t(a.value(6).toInt());
+        e.param = uint16_t(a.value(7).toInt(nullptr, 0));
+        requireTool()->applyStroke({ e });
+        report("voxel edit at z " + std::to_string(e.pos[2]));
+      }
+      else if (cmd == "objects_list")
+      {
+        // objects_list [filter] [max]: M2s near the camera whose path contains the filter
+        QString const filter = a.value(1).toLower();
+        int const max = a.size() > 2 ? a.value(2).toInt() : 40;
+        std::vector<std::pair<float, std::string>> rows;
+        glm::vec3 const cam = _view->_camera.position;
+        world->getModelInstanceStorage().for_each_m2_instance([&](ModelInstance& mi)
+        {
+          std::string const path = mi.model->file_key().filepath();
+          if (!filter.isEmpty() && !QString::fromStdString(path).toLower().contains(filter))
+            return;
+          glm::vec3 const w = Noggit::Everwood::noggitToWow(mi.pos);
+          char b[300];
+          std::snprintf(b, sizeof b, "m2 uid %u %s wow %.1f %.1f %.1f scale %.2f", mi.uid, path.c_str(), w.x, w.y, w.z, mi.scale);
+          rows.emplace_back(glm::distance(glm::vec2(mi.pos.x, mi.pos.z), glm::vec2(cam.x, cam.z)), b);
+        });
+        std::sort(rows.begin(), rows.end());
+        for (int i = 0; i < int(rows.size()) && i < max; ++i)
+          report(rows[size_t(i)].second);
+        report("objects_list: " + std::to_string(rows.size()) + " match");
+      }
+      else
+      {
+        report("FAIL unknown map check command " + cmd.toStdString());
+        finish(5);
+      }
     }
 
     struct PendingModal { QString png; QString button; bool text_input = false; QString text; };
@@ -1706,6 +2292,12 @@ namespace Noggit::Everwood
     clock::time_point _perfT0 = clock::now();
 
     int _left = 2580, _top = 20, _width = 1500, _height = 950;
+    std::uint32_t _lastUid = 0;
+    std::map<QString, std::uint32_t> _names;
+    std::map<std::uint32_t, float> _marks;
+    int _followMoves = 0;
+    bool _mapcheckWait = false;
+    clock::time_point _mapcheckDeadline;
 
     clock::time_point _wait_until = clock::now();
     int _tile_wait_x = -1, _tile_wait_z = -1;

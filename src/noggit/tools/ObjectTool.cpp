@@ -15,6 +15,7 @@
 #include <noggit/ui/object_palette.hpp>
 #include <noggit/ui/windows/noggitWindow/NoggitWindow.hpp>
 #include <noggit/World.h>
+#include <noggit/ui/MapCheckPanel.hpp>
 
 #include <QDateTime>
 #include <QSettings>
@@ -365,6 +366,16 @@ namespace Noggit
             NOGGIT_ACTION_MGR->beginAction(mapView(), Noggit::ActionFlags::eOBJECTS_TRANSFORMED);
             mapView()->snap_selected_models_to_the_ground();
             NOGGIT_ACTION_MGR->endAction();
+            });
+
+        // Everwood Map Check: rest the whole base on the ground / floor, or tilt to the ground first (one undo step).
+        addMenuItem(menu, "Rest Selected On Ground (Map Check)", QKeySequence(Qt::SHIFT | Qt::Key_PageDown), has_selected_objects, [=] {
+            if (auto* panel = Noggit::Ui::MapCheckPanel::current())
+                panel->restSelection();
+            });
+        addMenuItem(menu, "Align Selected To Terrain (Map Check)", QKeySequence(Qt::CTRL | Qt::Key_PageDown), has_selected_objects, [=] {
+            if (auto* panel = Noggit::Ui::MapCheckPanel::current())
+                panel->alignSelection();
             });
 
         addMenuItem(menu, "Save objects coords(to file)", QKeySequence::UnknownKey, has_selected_objects, [=] {

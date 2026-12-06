@@ -9,6 +9,8 @@
 #include <noggit/ui/tools/UiCommon/ExtendedSlider.hpp>
 #include <noggit/ui/tools/UiCommon/ImageMaskSelector.hpp>
 #include <noggit/World.h>
+#include <noggit/everwood/MapCheck.hpp>
+#include <noggit/ui/MapCheckPanel.hpp>
 
 #include <QtWidgets/QButtonGroup>
 #include <QtWidgets/qcheckbox.h>
@@ -127,6 +129,8 @@ namespace Noggit
       settings_layout->addWidget(_speed_slider);
       settings_layout->addWidget(_snap_m2_objects_chkbox);
       settings_layout->addWidget(_snap_wmo_objects_chkbox);
+      // Everwood Map Check: resting objects follow the ground (the snap boxes above choose which kinds).
+      settings_layout->addWidget(Noggit::Ui::makeFollowGroundCheckBox(this));
 
       layout->addWidget(settings_group);
 
@@ -275,7 +279,25 @@ namespace Noggit
       float radius =  static_cast<float>(_radius_slider->value());
       if(_edit_type != eTerrainType_Vertex)
       {
-        if (_image_mask_group->isEnabled())
+        bool const m2 = _snap_m2_objects_chkbox->isChecked(), wmo = _snap_wmo_objects_chkbox->isChecked();
+        if (MapCheck::followGroundEnabled())
+        {
+          // Everwood Map Check: objects resting on the ground move with it, the rest stay (EVERWOOD-MODE.md).
+          auto* layer = MapCheck::activeLayer(world);
+          if (_image_mask_group->isEnabled())
+            MapCheck::followGroundEdit(world, layer, pos, radius * 1.4143f, m2, wmo, [&]
+            {
+              world->stamp(pos, dt * _speed_slider->value(), &_mask_image, radius,
+                           _inner_radius_slider->value(),  _edit_type, _image_mask_group->getBrushMode());
+            });
+          else
+            MapCheck::followGroundEdit(world, layer, pos, brushShape() == BrushShape::SQUARE ? radius * 1.4143f : radius
+                                       , m2, wmo, [&]
+            {
+              world->changeTerrain(pos, dt * _speed_slider->value(), radius, _edit_type, _inner_radius_slider->value(), brushShape());
+            });
+        }
+        else if (_image_mask_group->isEnabled())
         {
           // store the ground height diff at center of all objects hit before editing it
           std::vector<std::pair<SceneObject*, float>> objects_ground_distance = world->getObjectsGroundDistance(pos, radius

@@ -96,6 +96,16 @@ namespace Noggit::Everwood
 
     // ---- queries
     bool rawGround(float wowX, float wowY, float& height);
+    // Map Check (EVERWOOD-MODE.md "Map Check"): the voxel ground under (x, y), WoW axes. edited = the voxel mesh
+    // replaces the ADT terrain in this lattice column (the terrain must not count as support there); z = the visible
+    // surface at or below fromZ (the surface above it when fromZ is inside solid ground), none when nothing is within
+    // maxDrop. Outside the edited columns: edited = false.
+    struct GroundProbe
+    {
+      bool edited = false;
+      std::optional<float> z;
+    };
+    GroundProbe groundProbe(float wowX, float wowY, float fromZ, float maxDrop);
     // world.rs raymarch through the field (active chunk) or the raw ADT ground + lift (elsewhere).
     std::optional<AimHit> raycast(glm::vec3 const& wowOrigin, glm::vec3 const& wowDir, float maxDist);
     // Where a terrain tool's cursor belongs, Noggit axes: the voxel surface when the ray meets it around an edit

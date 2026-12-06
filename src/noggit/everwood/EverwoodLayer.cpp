@@ -935,6 +935,44 @@ namespace Noggit::Everwood
     return std::nullopt;
   }
 
+  EverwoodLayer::GroundProbe EverwoodLayer::groundProbe(float x, float y, float fromZ, float maxDrop)
+  {
+    GroundProbe out;
+    if (_journal.Edits().empty())
+      return out;
+    if (!_dirtyColumns.empty())
+      flushColumns();
+    if (_editedMax.x < _editedMin.x || x < _editedMin.x - 1.f || x > _editedMax.x + 1.f || y < _editedMin.y - 1.f
+        || y > _editedMax.y + 1.f)
+      return out;
+    int32_t const ix = int32_t(std::floor(x / VOXEL_SIZE)), iy = int32_t(std::floor(y / VOXEL_SIZE));
+    if (!columnChangedAt(ix, iy))
+      return out;
+    out.edited = true;
+    if (aimDensity(glm::vec3(x, y, fromZ)) < 0.f)
+    {
+      // Inside the ground: the surface above.
+      float z = fromZ;
+      for (int i = 0; i < 512 && aimDensity(glm::vec3(x, y, z)) < 0.f; ++i)
+        z += 0.25f;
+      float a = z - 0.25f, b = z;
+      for (int i = 0; i < 10; ++i)
+      {
+        float const m = 0.5f * (a + b);
+        if (aimDensity(glm::vec3(x, y, m)) < 0.f)
+          a = m;
+        else
+          b = m;
+      }
+      out.z = b - RENDER_DROP;
+      return out;
+    }
+    float t = 0.f;
+    if (auto const hit = march(glm::vec3(x, y, fromZ), glm::vec3(0.f, 0.f, -1.f), t, maxDrop))
+      out.z = hit->pos.z - RENDER_DROP;
+    return out;
+  }
+
   bool EverwoodLayer::cellHiddenAt(float wowX, float wowY) const
   {
     int tx, ty;
