@@ -1671,7 +1671,8 @@ namespace Noggit::Everwood
                || cmd == "model_info" || cmd == "expect_tilt" || cmd == "expect_rest" || cmd == "expect_model_z"
                || cmd == "objects_list" || cmd == "select_model" || cmd == "camera_model" || cmd == "expect_follow_moves"
                || cmd == "terrain_at" || cmd == "vedit" || cmd == "name" || cmd == "expect_settled" || cmd == "expect_support"
-               || cmd == "model_mark" || cmd == "expect_model_dz" || cmd == "tiles_loaded")
+               || cmd == "model_mark" || cmd == "expect_model_dz" || cmd == "tiles_loaded" || cmd == "place_wmo"
+               || cmd == "wmo_vbox" || cmd == "expect_selected")
       {
         runMapCheck(cmd, a, line);
       }
@@ -1747,10 +1748,11 @@ namespace Noggit::Everwood
     std::string findingText(Noggit::MapCheck::Finding const& f, bool ignored)
     {
       glm::vec3 const w = Noggit::Everwood::noggitToWow(f.pos);
-      char b[512];
-      std::snprintf(b, sizeof b, "finding %s uid %u %s tile %d_%d wow %.1f %.1f %.1f value %.3f fraction %.2f%s | %s",
-                    Noggit::MapCheck::kindId(f.kind), f.uid, f.model.c_str(), f.tileX, f.tileZ, w.x, w.y, w.z, f.value, f.fraction,
-                    ignored ? " [ignored]" : "", f.detail.c_str());
+      char b[768];
+      std::string const second = f.pair ? " x uid " + std::to_string(f.uid2) + " " + f.model2 : std::string();
+      std::snprintf(b, sizeof b, "finding %s uid %u %s%s tile %d_%d wow %.1f %.1f %.1f value %.3f fraction %.2f%s | %s",
+                    Noggit::MapCheck::kindId(f.kind), f.uid, f.model.c_str(), second.c_str(), f.tileX, f.tileZ, w.x, w.y, w.z, f.value,
+                    f.fraction, ignored ? " [ignored]" : "", f.detail.c_str());
       return b;
     }
 
@@ -1846,13 +1848,31 @@ namespace Noggit::Everwood
           bool const ok = t.startsWith('>') ? n > want : t.startsWith('<') ? n < want : n == want;
           expect(ok, "map check shown findings " + std::to_string(n) + " vs " + t.toStdString());
         }
+        else if (what == "pair" || what == "nopair" || what == "pairvalue" || what == "pairignored")
+        {
+          // expect_mapcheck pair <a> <b> [kind] | nopair <a> <b> | pairvalue <a> <b> <value> <tol> | pairignored <a> <b> 0|1
+          std::uint32_t const ua = uidArg(a.value(2)), ub = uidArg(a.value(3));
+          Noggit::MapCheck::Finding const* hit = p->findPair(ua, ub);
+          std::string const label = "pair " + std::to_string(ua) + " x " + std::to_string(ub);
+          std::string const text = hit ? ": " + findingText(*hit, p->isIgnored(*hit)) : std::string(" (no finding)");
+          if (what == "pair")
+            expect(hit && (a.size() < 5 || a.value(4) == MC::kindId(hit->kind)), "map check reports " + label
+                   + (a.size() < 5 ? std::string() : " as " + a.value(4).toStdString()) + text);
+          else if (what == "nopair")
+            expect(!hit, "map check does not report " + label + text);
+          else if (what == "pairvalue")
+            expect(hit && std::fabs(hit->value - a.value(4).toFloat()) <= a.value(5).toFloat(), "map check value of " + label + " = "
+                   + a.value(4).toStdString() + " +- " + a.value(5).toStdString() + text);
+          else
+            expect(hit && p->isIgnored(*hit) == (a.value(4).toInt() != 0), "map check " + label + (a.value(4).toInt() ? " is ignored" : " is not ignored") + text);
+        }
         else
         {
           std::uint32_t const uid = uidArg(a.value(2));
           QString const kind = a.value(3);
           Noggit::MapCheck::Finding const* hit = nullptr;
           for (auto const& fd : p->findings())
-            if (fd.uid == uid && (kind.isEmpty() || kind == MC::kindId(fd.kind)))
+            if ((fd.uid == uid || (fd.pair && fd.uid2 == uid)) && (kind.isEmpty() || kind == MC::kindId(fd.kind)))
               hit = &fd;
           if (what == "contains")
             expect(hit != nullptr, "map check reports uid " + std::to_string(uid) + (kind.isEmpty() ? "" : " as " + kind.toStdString())
@@ -1879,7 +1899,7 @@ namespace Noggit::Everwood
             bool const want = a.value(3).toInt() != 0;
             bool is = false;
             for (auto const& fd : p->findings())
-              if (fd.uid == uid)
+              if (fd.uid == uid && !fd.pair)
                 is = p->isIgnored(fd);
             expect(is == want, "map check uid " + std::to_string(uid) + (want ? " is ignored" : " is not ignored"));
           }
@@ -1922,6 +1942,83 @@ namespace Noggit::Everwood
         // mapcheck_ignore <uid|last> [1|0]
         mapCheckPanel()->ignoreUid(uidArg(a.value(1)), a.size() > 2 ? a.value(2).toInt() != 0 : true);
         report("ignore list now " + std::to_string(mapCheckPanel()->ignoreCount()) + " entries");
+      }
+      else if (cmd == "mapcheck_ignore_pair")
+      {
+        // mapcheck_ignore_pair <a> <b> [1|0]
+        mapCheckPanel()->ignorePair(uidArg(a.value(1)), uidArg(a.value(2)), a.size() > 3 ? a.value(3).toInt() != 0 : true);
+        report("ignore list now " + std::to_string(mapCheckPanel()->ignoreCount()) + " entries");
+      }
+      else if (cmd == "mapcheck_jump_pair" || cmd == "mapcheck_select_pair")
+      {
+        // mapcheck_jump_pair <a> <b>: the row's Jump; mapcheck_select_pair <a> <b>: its Select both
+        if (cmd == "mapcheck_jump_pair")
+          mapCheckPanel()->jumpToPair(uidArg(a.value(1)), uidArg(a.value(2)));
+        else
+          mapCheckPanel()->selectPair(uidArg(a.value(1)), uidArg(a.value(2)));
+        glm::vec3 const c = Noggit::Everwood::noggitToWow(_view->_camera.position);
+        char b[200];
+        std::snprintf(b, sizeof b, "%s: selected %d, camera wow %.1f %.1f %.1f", cmd.toStdString().c_str(), world->get_selected_model_count(), c.x, c.y, c.z);
+        report(b);
+      }
+      else if (cmd == "expect_selected")
+      {
+        // expect_selected <n> [uid ...]: n objects selected (and these among them)
+        bool ok = int(world->get_selected_model_count()) == a.value(1).toInt();
+        std::string got;
+        for (SceneObject* o : world->get_selected_objects())
+          got += " " + std::to_string(o->uid);
+        for (int i = 2; i < a.size(); ++i)
+        {
+          bool in = false;
+          for (SceneObject* o : world->get_selected_objects())
+            in = in || o->uid == uidArg(a.value(i));
+          ok = ok && in;
+        }
+        expect(ok, "selected" + got + " (want " + a.value(1).toStdString() + ")");
+      }
+      else if (cmd == "place_wmo")
+      {
+        // place_wmo <path> <wow x> <wow y> <z|g[+-d]> [yaw] [scale]: add a WMO as paste does (not an undo step); uid = last
+        float const z = heightArg(a.value(4), f(2), f(3));
+        glm::vec3 const pos = Noggit::Everwood::wowToNoggit(glm::vec3(f(2), f(3), z));
+        _view->makeCurrent();
+        OpenGL::context::scoped_setter const _(::gl, _view->context());
+        auto* wmo = world->addWMOAndGetInstance(QString(a.value(1)).replace('|', ' ').toStdString(), pos
+                                                , math::degrees::vec3(0.f, a.size() > 5 ? f(5) : 0.f, 0.f), a.size() > 6 ? f(6) : 1.f, false);
+        wmo->wmo->wait_until_loaded();
+        wmo->wmo->waitForChildrenLoaded();
+        wmo->recalcExtents();
+        _lastUid = wmo->uid;
+        report("placed wmo uid " + std::to_string(wmo->uid) + " at wow " + std::to_string(f(2)) + " " + std::to_string(f(3)) + " " + std::to_string(z)
+               + (wmo->wmo->loading_failed() ? " [WMO FAILED TO LOAD]" : ""));
+        expect(!wmo->wmo->loading_failed(), "wmo loaded");
+      }
+      else if (cmd == "wmo_vbox")
+      {
+        // wmo_vbox <uid>: the box of the WMO's transformed triangles (WoW axes), from the group geometry
+        SceneObject* obj = objectArg(a.value(1));
+        if (!obj || obj->which() != eWMO)
+          return;
+        auto* wi = static_cast<WMOInstance*>(obj);
+        glm::mat4x4 const m = wi->transformMatrix();
+        glm::vec3 lo(std::numeric_limits<float>::max()), hi(std::numeric_limits<float>::lowest());
+        size_t tris = 0;
+        for (auto const& g : wi->wmo->groups)
+        {
+          for (auto const& v : g.cpuVertices())
+          {
+            glm::vec3 const w = Noggit::Everwood::noggitToWow(glm::vec3(m * glm::vec4(v, 1.f)));
+            lo = glm::min(lo, w);
+            hi = glm::max(hi, w);
+          }
+          tris += g.cpuIndices().size() / 3;
+        }
+        glm::vec3 const p = Noggit::Everwood::noggitToWow(obj->pos);
+        char b[300];
+        std::snprintf(b, sizeof b, "wmo %u pos wow %.2f %.2f %.2f vbox wow %.2f %.2f %.2f .. %.2f %.2f %.2f (size %.2f %.2f %.2f) %zu groups %zu triangles",
+                      obj->uid, p.x, p.y, p.z, lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, hi.x - lo.x, hi.y - lo.y, hi.z - lo.z, wi->wmo->groups.size(), tris);
+        report(b);
       }
       else if (cmd == "mapcheck_show_ignored")
       {

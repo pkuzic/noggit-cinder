@@ -208,6 +208,10 @@ public:
   [[nodiscard]]
   bool is_indoor() const;
 
+  // EVERWOOD Map Check (WMO overlap): the group's CPU geometry, group space (all triangles: render + collision-only)
+  [[nodiscard]] std::vector<::glm::vec3> const& cpuVertices() const { return _vertices; }
+  [[nodiscard]] std::vector<uint16_t> const& cpuIndices() const { return _indices; }
+
   [[nodiscard]]
   Noggit::Rendering::WMOGroupRender* renderer();;
   ::glm::vec3 center;

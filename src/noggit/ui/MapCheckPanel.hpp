@@ -102,6 +102,12 @@ namespace Noggit::Ui
     void ignoreUid(std::uint32_t uid, bool ignore);
     void setShowIgnored(bool on);
     void jumpTo(std::uint32_t uid);
+    // ---- pair findings (WMO overlap / duplicate WMO), by both uids in either order
+    MapCheck::Finding const* findPair(std::uint32_t a, std::uint32_t b) const;
+    void ignorePair(std::uint32_t a, std::uint32_t b, bool ignore);
+    void jumpToPair(std::uint32_t a, std::uint32_t b);     // camera to the deepest intersection point, both selected
+    int selectPair(std::uint32_t a, std::uint32_t b);
+    MapCheck::OverlapChecker::Stats const& lastOverlapStats() const { return _lastOverlap; }
     void reloadIgnoreList();
     size_t ignoreCount() const { return _ignore.size(); }
     std::string ignorePath() const { return _ignore.path(); }
@@ -129,6 +135,8 @@ namespace Noggit::Ui
     void finishScan(bool cancelled);
     bool processTile(InFlight& t, qint64 budgetEnd);
     void releaseTile(InFlight const& t);
+    // Tiles loaded only so that the WMOs a tile's WMOs may overlap are there; unloaded once not needed (atEnd: all).
+    void releaseExtraTiles(bool atEnd);
     void rebuildList();
     void recheck(std::uint32_t uid);
     void updateTileLabel();
@@ -146,6 +154,7 @@ namespace Noggit::Ui
     QDoubleSpinBox* _partial = nullptr;
     QDoubleSpinBox* _buried = nullptr;
     QDoubleSpinBox* _maxTilt = nullptr;
+    QDoubleSpinBox* _overlapTol = nullptr;
     QComboBox* _upright = nullptr;
     QLineEdit* _skip = nullptr;
     QPushButton* _runButton = nullptr;
@@ -171,6 +180,14 @@ namespace Noggit::Ui
     std::vector<std::uint32_t> _curUids;
     size_t _curNext = 0;
     std::set<std::pair<std::uint32_t, int>> _seen;     // uid + kind already reported this scan
+    // WMO overlap pass of the tile being processed: the pairs it owns (lower uid homed here) and how far it got
+    MapCheck::OverlapChecker _overlap;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> _curPairs;
+    size_t _curPairNext = 0;
+    bool _curPairsBuilt = false;
+    std::vector<std::pair<int, int>> _extraTiles;
+    std::set<std::pair<std::uint32_t, std::uint32_t>> _seenPairs;
+    MapCheck::OverlapChecker::Stats _lastOverlap;
     double _lastSeconds = 0;
     int _lastTiles = 0, _lastObjects = 0;
     bool _lastCancelled = false;

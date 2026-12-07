@@ -6,14 +6,16 @@
 //
 // Coordinates are Noggit's (y up) unless a name says wow.
 //
-// Adding a check type (e.g. WMO-WMO overlap, lane B): add a Kind, a CheckType entry in checkTypes() and a branch in
-// Scanner::scanObject (or a pass of your own over the tile); its fixes are FixKind values handled in applyFix.
+// Adding a check type: add a Kind, a CheckType entry in checkTypes() and either a branch in checkObject (one object)
+// or a pass of its own over the tile (as the WMO overlap pass in MapCheckPanel::processTile does); its fixes are
+// FixKind values handled in applyFix. Pair findings (two objects, e.g. WMO overlap) set Finding::pair.
 #pragma once
 
 #include <glm/glm.hpp>
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -22,6 +24,7 @@
 class World;
 class SceneObject;
 class MapView;
+class WMOInstance;
 
 namespace Noggit::Everwood
 {
@@ -36,11 +39,12 @@ namespace Noggit::MapCheck
     Floating = 0,
     PartlyFloating = 1,
     Buried = 2,
-    // lane B: WmoOverlap = 3, ...
+    WmoOverlap = 3,                    // pair: two WMOs whose geometry cuts into each other
+    DuplicateWmo = 4,                  // pair: the same WMO twice at the same place
   };
 
-  char const* kindId(Kind kind);      // "floating", "partly_floating", "buried"
-  char const* kindLabel(Kind kind);   // "Floating", "Partly floating", "Buried"
+  char const* kindId(Kind kind);      // "floating", "partly_floating", "buried", "wmo_overlap", "duplicate_wmo"
+  char const* kindLabel(Kind kind);   // "Floating", "Partly floating", "Buried", "WMO overlap", "Duplicate WMO"
 
   enum class FixKind
   {
@@ -67,6 +71,9 @@ namespace Noggit::MapCheck
     bool checkFloating = true;
     bool checkPartly = true;
     bool checkBuried = false;        // off by default: many rocks are sunk on purpose
+    bool checkOverlap = true;        // WMO overlap (pairs)
+    bool checkDuplicate = true;      // duplicate WMO (pairs)
+    float overlapTolerance = 0.2f;   // yd: WMOs cutting into each other by no more than this only touch
     bool includeM2 = true;
     bool includeWmo = true;
     float maxTiltDeg = 30.f;         // Align: steeper ground clamps to this
@@ -164,10 +171,53 @@ namespace Noggit::MapCheck
     float fraction = 0.f;            // partly floating: share of the footprint that hangs
     std::vector<FixKind> fixes;      // the first is the default "Fix"
     std::string detail;
+    // Pair findings (WMO overlap / duplicate): uid / model is the lower uid, uid2 / model2 the other one; pos is the
+    // deepest intersection point (Jump goes there and selects both). They have no fixes.
+    bool pair = false;
+    std::uint32_t uid2 = 0;
+    std::string model2;
   };
 
   // The findings for one object (empty when it is fine or not loaded).
   std::vector<Finding> checkObject(SupportContext& ctx, SceneObject* obj, Settings const& s);
+
+  // ---- WMO overlap (pairs). See EVERWOOD-MODE.md "Map Check", WMO overlap.
+  // Penetration depth (a sampled minimum translation distance): sample points on A's triangles inside the two boxes'
+  // overlap; a point is "inside B" when rays from it in 18 directions hit B's triangles in all but at most 2 (an
+  // open door or window may let a ray out). Along each direction d, A must move as far as the largest distance from
+  // one of its inside points to where the ray along d leaves B for good (the last hit), and B's points inside A must
+  // move the same along -d. The depth is the smallest of those over the 18 directions; Jump goes to the point that
+  // needs it. Depth <= overlapTolerance = touching.
+  class OverlapChecker
+  {
+  public:
+    OverlapChecker();
+    ~OverlapChecker();
+    // The finding for this pair (lower uid first in the result), or nullopt when they do not overlap.
+    std::optional<Finding> checkPair(WMOInstance* a, WMOInstance* b, Settings const& s);
+    // The loaded WMOs with a higher uid than `a` whose box overlaps a's box (+ tolerance): the pairs `a` owns.
+    static std::vector<WMOInstance*> partners(World* world, WMOInstance* a, Settings const& s);
+    // Whether this WMO takes part in the overlap check (loaded, not skipped by the skip patterns, not a preview).
+    static bool eligible(WMOInstance* w, Settings const& s);
+    void clear();
+
+    struct Stats
+    {
+      int pairs = 0;                 // pairs whose real geometry was tested
+      int meshes = 0;                // instances whose triangles were transformed
+      long long triangles = 0;       // triangles transformed
+      long long samples = 0;         // sample points tested
+      long long rays = 0;
+      double meshMs = 0, testMs = 0;
+    };
+    Stats stats;
+
+  private:
+    struct Mesh;
+    Mesh const* mesh(WMOInstance* w);
+    std::unordered_map<std::uint32_t, std::unique_ptr<Mesh>> _meshes;
+    long long _cachedTriangles = 0;
+  };
 
   // ---- fixes: call with an open Noggit action (the caller begins / ends it); they register the transform, move
   // the object through the normal path (tiles marked changed, Ctrl+Z restores). Return false when nothing was done.
@@ -212,6 +262,15 @@ namespace Noggit::MapCheck
     bool contains(int mapId, std::uint32_t uid, std::string const& model, std::string const& kind) const;
     void add(int mapId, std::uint32_t uid, std::string const& model, std::string const& kind);
     void remove(int mapId, std::uint32_t uid, std::string const& model, std::string const& kind);
+    // Pair entries (WMO overlap): keyed by both uid + model path, in either order, + kind (+ map).
+    bool containsPair(int mapId, std::uint32_t uid, std::string const& model, std::uint32_t uid2, std::string const& model2
+                      , std::string const& kind) const;
+    void addPair(int mapId, std::uint32_t uid, std::string const& model, std::uint32_t uid2, std::string const& model2
+                 , std::string const& kind);
+    void removePair(int mapId, std::uint32_t uid, std::string const& model, std::uint32_t uid2, std::string const& model2
+                    , std::string const& kind);
+    // Any finding: a pair finding by its pair key, the others by uid + model + kind.
+    bool contains(int mapId, Finding const& f) const;
     size_t size() const { return _entries.size(); }
     std::string const& path() const { return _path; }
 
@@ -222,7 +281,12 @@ namespace Noggit::MapCheck
       std::uint32_t uid;
       std::string model;
       std::string kind;
+      bool pair = false;             // uid2 / model2 are set (written to the file only for pair entries)
+      std::uint32_t uid2 = 0;
+      std::string model2;
     };
+    bool matchPair(Entry const& e, int mapId, std::uint32_t uid, std::string const& model, std::uint32_t uid2
+                   , std::string const& model2, std::string const& kind) const;
     std::string _path;
     std::vector<Entry> _entries;
   };

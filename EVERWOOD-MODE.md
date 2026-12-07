@@ -358,6 +358,41 @@ nothing at all below it (an ADT hole with no WMO under it, such as a cellar door
 - **Buried**: every sample is sunk deeper than **2 yd**. This check is off by default, because many rocks are sunk on
   purpose.
 
+**WMO overlap** (on by default) is a "please check" list of buildings that cut into each other. It never fixes
+anything, because some overlaps are on purpose (a tower built into a wall, a bridge resting on a pier).
+- **Pairs.** Two WMOs are tested when their boxes overlap. A pair belongs to the tile that holds the position of its
+  lower-uid WMO, so a pair across a tile border is tested once, and the tile picker limits the check like the others.
+- **Real geometry.** Each WMO's triangles (all of them: render and collision-only) are transformed by the instance
+  (position, rotation, scale) once per scan and put in a grid; the cache is dropped when the scan ends.
+- **The value: penetration depth.** It is a sampled "minimum push-out distance". Points are sampled on the triangles
+  of each WMO inside the overlap of the two boxes (every 1 yd, wider spacing past 1,200 points; a coarse pass at 2.5
+  yd first, and a pair with no point inside the other ends there). A point counts as inside the other WMO when rays
+  in 18 directions (6 axes, 8 diagonals, 4 horizontal diagonals) hit it in all but at most 2 directions; an open door
+  or window may let a ray out. Along each direction, A has to move as far as the largest distance from one of its
+  inside points to where the ray leaves B for good (the last hit), and B's inside points have to clear A the same
+  way in the opposite direction. The row's value is the smallest of those 18 distances, in yd: how far one of the
+  two must move, in the cheapest of the 18 directions, before no sampled point is inside the other. The point that
+  needs that distance is where **Jump** goes. A wall pushed 3 yd into another building reads 3.0 yd (tested on
+  humantwostory.wmo: 0.6 / 1.6 / 2.6 / 3.6 yd for pushes of 0.6 / 1.6 / 2.6 / 3.6 yd past the first contact). A small
+  building inside a room of a big one is inside the big one, so it is reported; its value is its shortest way out,
+  often down through the floor. Points that would enter the other WMO on the way are not counted, so a long thin
+  crossing reads shallower than it looks.
+- **Touching** is not reported: a pair whose depth is at most **Overlap: touching within** (default **0.2 yd**) only
+  touches. Two thin open shapes crossing (two fences, two single-sided walls) enclose nothing, so they are not reported.
+- **Duplicate WMO** (its own checkbox, on by default) reports the same model twice at the same place (within 0.05 yd,
+  0.5 deg, same scale). Such a pair is not also reported as an overlap.
+- **Tiles under the box.** A WMO that overlaps one of the tile's WMOs may be referenced only by a neighbouring tile,
+  so before the pairs of a tile are listed, the tiles under the boxes of its WMOs are loaded (and unloaded again
+  afterwards, unless changed). That makes the result the same whatever happened to be loaded.
+- **Row.** The Object column names both models and uids. **Jump** puts the camera at the deepest point and selects
+  both. There is no Fix; the button is **Select both**. **Ignore** stores the pair (both uids and model paths, in
+  either order) in the same ignore file, with `uid2` / `model2`. **Fix all shown** skips pairs, and **Select all
+  shown** selects both WMOs of a pair.
+- **Speed** (Everwood map 0, RelWithDebInfo): one tile with 4 test pairs, under 1 s. 97 tiles with 499 pairs,
+  everything on: 44 s, of which the pairs take 18 s. The whole map, 741 tiles with 1,348 pairs and only the WMO
+  checks on: 83 s, of which the pairs take 35 s and transforming 6.6 million triangles of 1,377 WMOs takes 0.9 s.
+- **Not checked:** WMO doodads (M2s placed by the WMO), WMO liquids, and M2s inside WMO walls.
+
 A tree on a gentle slope is not flagged, because its trunk ring touches the ground. Models whose path contains a word
 from **Skip models with** are never reported. The default list is critter, bird, butterfl, firefl, banner, lantern,
 chain, hanging, torch, lights/, cloud, smoke, fog, spell, _fx and sky: things that hang or fly on purpose.
@@ -411,14 +446,18 @@ the two snap boxes still choose whether M2s and/or WMOs follow. When it is off, 
 - panel: `mapcheck_show`, `mapcheck_tiles`, `mapcheck_set`, `mapcheck_run`, `mapcheck_report`, `mapcheck_panel_shot`;
 - results and fixes: `expect_mapcheck count|contains|lacks|value|fraction|ignored`, `mapcheck_fix`, `mapcheck_ignore`,
   `mapcheck_show_ignored`, `mapcheck_select_shown`, `mapcheck_rest_selection` / `mapcheck_align_selection`;
+- WMO pairs: `expect_mapcheck pair|nopair <a> <b> [kind]`, `expect_mapcheck pairvalue <a> <b> <v> <tol>`,
+  `expect_mapcheck pairignored <a> <b> 0|1`, `mapcheck_ignore_pair <a> <b> [1|0]`, `mapcheck_jump_pair`,
+  `mapcheck_select_pair`, `expect_selected <n> [uid...]`, `place_wmo <wmo> x y <z|g+-d> [yaw] [scale]`, `wmo_vbox <uid>`;
 - objects: `place_model <m2> x y <z|g+-d|v+-d> [yaw] [scale]`, `name`, `move_model`, `model_info <uid> [v]`,
   `expect_rest|expect_settled|expect_support|expect_tilt|expect_model_z`;
 - terrain: `sculpt x y r delta`, `follow_ground 0|1`, `expect_follow_moves`, `terrain_plane`, `terrain_step`,
   `terrain_at`, `vedit`.
 
-**For later check types** (e.g. WMO overlap): add an id to `MapCheck::checkTypes()`, a `Kind` value with a name in
-`kindId` / `kindLabel`, and produce `Finding`s in the per-tile pass marked in `MapCheckPanel::processTile`. The list,
-Jump, Ignore (keyed by kind name) and the smoke commands then work unchanged.
+**For later check types:** add an id to `MapCheck::checkTypes()`, a `Kind` value with a name in `kindId` / `kindLabel`,
+and produce `Finding`s, either per object in `checkObject` or in a per-tile pass like the WMO overlap pass in
+`MapCheckPanel::processTile`. A finding about two objects sets `Finding::pair`, `uid2` and `model2`; the list, Jump,
+Ignore (by the pair key) and the smoke commands then handle it.
 
 ## Object IDs (UID)
 
@@ -538,6 +577,45 @@ M2 и WMO, основание которых ни на что не опирае�
 **Skip models with**, не показываются никогда. По умолчанию это critter, bird, butterfl, firefl, banner, lantern,
 chain, hanging, torch, lights/, cloud, smoke, fog, spell, _fx и sky: всё, что висит или летает нарочно.
 
+**WMO overlap** (по умолчанию включено) — список «проверьте, пожалуйста» для зданий, которые врезаются друг в
+друга. Сама проверка ничего не исправляет: некоторые пересечения сделаны нарочно (башня, встроенная в стену, мост,
+лежащий на опоре).
+- **Пары.** Два WMO проверяются, когда их боксы пересекаются. Пара принадлежит тайлу, на котором стоит WMO с меньшим
+  uid, так что пара на границе тайлов проверяется один раз, а выбор тайлов ограничивает проверку, как и для остальных.
+- **Настоящая геометрия.** Треугольники каждого WMO (все: видимые и только для коллизии) один раз за проверку
+  переводятся в мировые координаты экземпляра (позиция, поворот, масштаб) и раскладываются по сетке; после проверки
+  кэш сбрасывается.
+- **Значение: глубина проникновения.** Это выборочное «наименьшее расстояние выталкивания». На треугольниках каждого
+  WMO внутри пересечения двух боксов берутся точки (через 1 ярд, при большой площади шаг растёт, чтобы точек было не
+  больше 1200; сначала грубый проход с шагом 2,5 ярда, и если ни одна точка не внутри другого WMO, пара на этом
+  заканчивается). Точка считается внутри другого WMO, если лучи в 18 направлениях (6 осей, 8 диагоналей, 4
+  горизонтальные диагонали) попадают в него во всех направлениях, кроме не более чем 2: луч может выйти через открытую
+  дверь или окно. Вдоль каждого направления A нужно сдвинуть на наибольшее расстояние от его внутренней точки до места,
+  где луч окончательно выходит из B (последнее попадание), а внутренние точки B должны так же выйти из A в обратном
+  направлении. Значение строки — наименьшее из этих 18 расстояний, в ярдах: на сколько нужно сдвинуть одно из двух
+  зданий в самом выгодном из 18 направлений, чтобы ни одна точка выборки не осталась внутри другого. Туда, где нужна
+  эта величина, ведёт **Jump**. Стена, вдвинутая в другое здание на 3 ярда, даёт 3,0 ярда (проверено на
+  humantwostory.wmo: 0,6 / 1,6 / 2,6 / 3,6 ярда при сдвиге на 0,6 / 1,6 / 2,6 / 3,6 ярда после первого касания).
+  Маленькое здание в комнате большого находится внутри большого, поэтому попадает в список; его значение — кратчайший
+  путь наружу, часто вниз сквозь пол. Точки, которые по пути войдут в другое здание, не учитываются, поэтому длинное
+  тонкое пересечение выглядит мельче, чем есть.
+- **Тайлы под боксом.** WMO, пересекающий один из WMO тайла, может быть привязан только к соседнему тайлу, поэтому
+  перед составлением пар тайла загружаются тайлы под боксами его WMO (и потом выгружаются, если не изменены). Так
+  результат не зависит от того, что случайно было загружено.
+- **Касание** не попадает в список: пара с глубиной не больше **Overlap: touching within** (по умолчанию **0,2 ярда**)
+  только касается. Две тонкие открытые формы (два забора, две односторонние стены) ничего не охватывают, поэтому их
+  пересечение не сообщается.
+- **Duplicate WMO** (своя галочка, по умолчанию включена) сообщает об одной и той же модели дважды на одном месте
+  (в пределах 0,05 ярда, 0,5 градуса, тот же масштаб). Такая пара не сообщается ещё и как пересечение.
+- **Строка.** В колонке Object — обе модели и оба uid. **Jump** ставит камеру к самой глубокой точке и выделяет оба
+  WMO. Исправления нет; вместо Fix кнопка **Select both**. **Ignore** записывает пару (оба uid и пути моделей, в любом
+  порядке) в тот же файл игнорирования, с полями `uid2` / `model2`. **Fix all shown** пропускает пары, **Select all
+  shown** выделяет оба WMO пары.
+- **Скорость** (карта Everwood 0, сборка RelWithDebInfo): один тайл с 4 тестовыми парами — меньше 1 с. 97 тайлов с
+  499 парами, все проверки включены: 44 с, из них пары — 18 с. Вся карта, 741 тайл с 1348 парами, включены только
+  проверки WMO: 83 с, из них пары — 35 с, а перевод 6,6 млн треугольников 1377 WMO — 0,9 с.
+- **Не проверяется:** доодады WMO (M2, расставленные самим WMO), жидкости WMO и M2 внутри стен WMO.
+
 **Исправления.** В строке: **Jump** (камера к объекту, объект выделяется), **Fix** (исправление по умолчанию;
 стрелка открывает остальные) и **Ignore**. **Fix all shown** исправляет все строки списка одним шагом undo.
 **Select all shown** выделяет объекты списка.
@@ -579,9 +657,10 @@ chain, hanging, torch, lights/, cloud, smoke, fog, spell, _fx и sky: всё, ч
   (копать, насыпать, сглаживать, выравнивать, level, мост, рампа; не покраска).
 - **Не покрыто:** правки выделенных вершин, стек кистей, редактор нод, скрипты и правки модов Noggit.
 
-**Для будущих проверок** (например, пересечения WMO): id в `MapCheck::checkTypes()`, значение `Kind` с именем в
-`kindId` / `kindLabel` и находки `Finding` в проходе по тайлу, отмеченном в `MapCheckPanel::processTile`. Список,
-Jump, Ignore (по имени вида) и смоук-команды работают без изменений.
+**Для будущих проверок:** id в `MapCheck::checkTypes()`, значение `Kind` с именем в `kindId` / `kindLabel` и находки
+`Finding` — либо для одного объекта в `checkObject`, либо в проходе по тайлу, как проход WMO overlap в
+`MapCheckPanel::processTile`. Находка о двух объектах ставит `Finding::pair`, `uid2` и `model2`; список, Jump, Ignore
+(по ключу пары) и смоук-команды её обрабатывают.
 
 ## ID объектов (UID)
 

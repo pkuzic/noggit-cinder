@@ -77,6 +77,11 @@ namespace Noggit::Ui
       p.replace('\\', '/');
       return p.section('/', -1);
     }
+
+    bool samePair(MapCheck::Finding const& f, std::uint32_t a, std::uint32_t b)
+    {
+      return f.pair && ((f.uid == a && f.uid2 == b) || (f.uid == b && f.uid2 == a));
+    }
   }
 
   QCheckBox* makeFollowGroundCheckBox(QWidget* parent)
@@ -302,6 +307,10 @@ namespace Noggit::Ui
     _buried = spin(0.5, 50, 2.0, 0.5, " yd", 1);
     _buried->setToolTip("Buried: sunk deeper than this at every base point.");
     form->addRow("Buried deeper than:", _buried);
+    _overlapTol = spin(0.0, 5.0, 0.2, 0.05, " yd");
+    _overlapTol->setToolTip("WMO overlap: two WMOs that cut into each other by no more than this only touch (not reported).\n"
+                            "The value of a row is how deep the deepest point of one WMO is inside the other.");
+    form->addRow("Overlap: touching within:", _overlapTol);
     _maxTilt = spin(0, 60, 30, 5, " deg", 0);
     _maxTilt->setToolTip("Align to terrain: steeper ground clamps to this tilt.");
     form->addRow("Align: max tilt:", _maxTilt);
@@ -329,7 +338,7 @@ namespace Noggit::Ui
     form->addRow(selRow);
     layout->addWidget(checks);
 
-    for (QDoubleSpinBox* s : { _tolerance, _partial, _buried, _maxTilt })
+    for (QDoubleSpinBox* s : { _tolerance, _partial, _buried, _maxTilt, _overlapTol })
       connect(s, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this] { readSettings(); });
     connect(_upright, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { readSettings(); });
 
@@ -362,12 +371,15 @@ namespace Noggit::Ui
     _list->setSortingEnabled(true);
     _list->sortByColumn(ColValue, Qt::DescendingOrder);
     _list->header()->setSectionResizeMode(ColModel, QHeaderView::Interactive);
-    _list->setColumnWidth(ColModel, 190);
+    _list->setColumnWidth(ColModel, 260);
     _list->setMinimumHeight(320);
     _list->header()->setStretchLastSection(false);
     connect(_list, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item, int)
     {
-      jumpTo(item->data(ColKind, Qt::UserRole).toUInt());
+      if (item->data(ColKind, Qt::UserRole + 3).toBool())
+        jumpToPair(item->data(ColKind, Qt::UserRole).toUInt(), item->data(ColKind, Qt::UserRole + 2).toUInt());
+      else
+        jumpTo(item->data(ColKind, Qt::UserRole).toUInt());
     });
     layout->addWidget(_list, 1);
 
@@ -382,8 +394,17 @@ namespace Noggit::Ui
     unignore->setToolTip("Un-ignore the selected rows (tick Show ignored to see them).");
     connect(unignore, &QPushButton::clicked, this, [this]
     {
+      std::vector<std::pair<std::uint32_t, std::uint32_t>> rows;   // (uid, uid2 or 0 for single findings)
       for (auto* item : _list->selectedItems())
-        ignoreUid(item->data(ColKind, Qt::UserRole).toUInt(), false);
+        rows.emplace_back(item->data(ColKind, Qt::UserRole).toUInt()
+                          , item->data(ColKind, Qt::UserRole + 3).toBool() ? item->data(ColKind, Qt::UserRole + 2).toUInt() : 0u);
+      for (auto const& [a, b] : rows)
+      {
+        if (b)
+          ignorePair(a, b, false);
+        else
+          ignoreUid(a, false);
+      }
     });
     bulk->addWidget(fixAll);
     bulk->addWidget(selAll);
@@ -425,7 +446,10 @@ namespace Noggit::Ui
       if (id == "floating") s.checkFloating = box->isChecked();
       else if (id == "partly_floating") s.checkPartly = box->isChecked();
       else if (id == "buried") s.checkBuried = box->isChecked();
+      else if (id == "wmo_overlap") s.checkOverlap = box->isChecked();
+      else if (id == "duplicate_wmo") s.checkDuplicate = box->isChecked();
     }
+    s.overlapTolerance = float(_overlapTol->value());
     s.includeM2 = _includeM2->isChecked();
     s.includeWmo = _includeWmo->isChecked();
     s.tolerance = float(_tolerance->value());
@@ -443,6 +467,7 @@ namespace Noggit::Ui
     else if (key == "partial") _partial->setValue(value.toDouble());
     else if (key == "buried_depth") _buried->setValue(value.toDouble());
     else if (key == "maxtilt") _maxTilt->setValue(value.toDouble());
+    else if (key == "overlap_tolerance") _overlapTol->setValue(value.toDouble());
     else if (key == "upright") _upright->setCurrentIndex(value.toInt());
     else if (key == "skip") _skip->setText(value == "-" ? QString() : QString(value).replace('|', ' '));
     else if (key == "m2") _includeM2->setChecked(value.toInt() != 0);
@@ -514,7 +539,7 @@ namespace Noggit::Ui
   bool MapCheckPanel::isIgnored(MapCheck::Finding const& f) const
   {
     World* w = world();
-    return w && _ignore.contains(int(w->getMapID()), f.uid, f.model, MapCheck::kindId(f.kind));
+    return w && _ignore.contains(int(w->getMapID()), f);
   }
 
   // ------------------------------------------------------------------------------------------------- scan
@@ -533,6 +558,11 @@ namespace Noggit::Ui
     });
     _findings.clear();
     _seen.clear();
+    _seenPairs.clear();
+    _overlap.clear();
+    _curPairs.clear();
+    _curPairNext = 0;
+    _curPairsBuilt = false;
     _inflight.clear();
     _curX = _curZ = -1;
     _curUids.clear();
@@ -573,6 +603,24 @@ namespace Noggit::Ui
     }
   }
 
+  void MapCheckPanel::releaseExtraTiles(bool atEnd)
+  {
+    std::vector<std::pair<int, int>> keep;
+    for (auto const& [x, z] : _extraTiles)
+    {
+      auto const same = [x = x, z = z](auto const& t) { return t.first == x && t.second == z; };
+      bool const pending = std::any_of(_inflight.begin(), _inflight.end(), [x = x, z = z](InFlight const& t) { return t.x == x && t.z == z; })
+                        || std::any_of(_queue.begin(), _queue.end(), same);
+      if (pending && !atEnd)
+      {
+        keep.emplace_back(x, z);   // checked later in this scan: released with the scan
+        continue;
+      }
+      releaseTile(InFlight{ x, z, true, 0, false });
+    }
+    _extraTiles = std::move(keep);
+  }
+
   void MapCheckPanel::finishScan(bool cancelled)
   {
     _timer.stop();
@@ -580,11 +628,15 @@ namespace Noggit::Ui
       releaseTile(t);
     _inflight.clear();
     _queue.clear();
+    releaseExtraTiles(true);
     _scanning = false;
     _lastCancelled = cancelled;
     _lastSeconds = double(_clock.elapsed()) / 1000.0;
     _lastTiles = _tilesDone;
     _lastObjects = _objectsDone;
+    _lastOverlap = _overlap.stats;
+    _overlap.clear();                // the transformed triangles are only kept during a scan
+    _curPairs.clear();
     _runButton->setEnabled(true);
     _cancelButton->setEnabled(false);
     _progress->setValue(_tilesDone);
@@ -600,6 +652,10 @@ namespace Noggit::Ui
       .arg(_lastSeconds, 0, 'f', 1).arg(_findings.size());
     if (_notLoaded)
       s += QString(", %1 object(s) not loaded (skipped)").arg(_notLoaded);
+    if (_lastOverlap.pairs || _lastOverlap.meshes)
+      s += QString("; WMO overlap: %1 pair(s) tested, %2 WMO(s) / %3 triangles transformed in %4 s, tests %5 s (%6 points, %7 rays)")
+        .arg(_lastOverlap.pairs).arg(_lastOverlap.meshes).arg(_lastOverlap.triangles).arg(_lastOverlap.meshMs / 1000.0, 0, 'f', 2)
+        .arg(_lastOverlap.testMs / 1000.0, 0, 'f', 2).arg(_lastOverlap.samples).arg(_lastOverlap.rays);
     return s;
   }
 
@@ -635,6 +691,9 @@ namespace Noggit::Ui
       _curZ = t.z;
       _curUids = std::move(mine);
       _curNext = 0;
+      _curPairs.clear();
+      _curPairNext = 0;
+      _curPairsBuilt = false;
     }
 
     auto ctx = context();
@@ -656,12 +715,88 @@ namespace Noggit::Ui
       for (auto& f : MapCheck::checkObject(ctx, obj, settings))
         if (_seen.insert({ f.uid, int(f.kind) }).second)
           _findings.push_back(std::move(f));
-      // lane B: a per-tile pass (e.g. WMO-WMO overlap) goes after this loop, once the tile is done.
       if (_clock.elapsed() >= budgetEnd)
         return false;
     }
+
+    // WMO overlap / duplicate WMO: once the tile's objects are done, the WMO pairs this tile owns. A pair belongs to
+    // the tile that holds the position of its lower-uid WMO, so a pair across a tile border is tested once.
+    if (settings.checkOverlap || settings.checkDuplicate)
+    {
+      if (!_curPairsBuilt)
+      {
+        // A WMO that overlaps one of this tile's WMOs is referenced by a tile under that WMO's box, so those tiles
+        // must be loaded (and their WMOs finished) first, or the result would depend on what happens to be loaded.
+        if (_clock.elapsed() - t.since < MODEL_WAIT_MS)
+        {
+          bool waiting = false;
+          float const margin = settings.overlapTolerance + 1.f;
+          std::vector<std::array<glm::vec3, 2>> boxes;
+          for (std::uint32_t uid : _curUids)
+          {
+            SceneObject* obj = w->getObjectInstance(uid);
+            if (!obj || obj->which() != eWMO || !obj->finishedLoading())
+              continue;
+            auto const e = obj->getExtents();
+            boxes.push_back(e);
+            TileIndex const lo(glm::vec3(e[0].x - margin, 0.f, e[0].z - margin));
+            TileIndex const hi(glm::vec3(e[1].x + margin, 0.f, e[1].z + margin));
+            for (std::size_t z = lo.z; z <= hi.z; ++z)
+              for (std::size_t x = lo.x; x <= hi.x; ++x)
+              {
+                TileIndex const n(x, z);
+                if (!n.is_valid() || !w->mapIndex.hasTile(n) || w->mapIndex.tileLoaded(n))
+                  continue;
+                waiting = true;
+                if (!w->mapIndex.tileAwaitingLoading(n))
+                {
+                  w->mapIndex.loadTile(n);
+                  _extraTiles.emplace_back(int(x), int(z));
+                }
+              }
+          }
+          if (!waiting && !boxes.empty())
+            w->getModelInstanceStorage().for_each_wmo_instance([&](WMOInstance& other)
+            {
+              if (waiting || other.finishedLoading() || other.chunk_mover_preview)
+                return;
+              auto const& e = other.getExtents();
+              for (auto const& b : boxes)
+                if (e[0].x <= b[1].x + margin && b[0].x <= e[1].x + margin && e[0].z <= b[1].z + margin && b[0].z <= e[1].z + margin)
+                  waiting = true;
+            });
+          if (waiting)
+            return false;
+        }
+        _curPairsBuilt = true;
+        _curPairs.clear();
+        _curPairNext = 0;
+        for (std::uint32_t uid : _curUids)
+        {
+          SceneObject* obj = w->getObjectInstance(uid);
+          if (!obj || obj->which() != eWMO)
+            continue;
+          for (WMOInstance* b : MapCheck::OverlapChecker::partners(w, static_cast<WMOInstance*>(obj), settings))
+            _curPairs.emplace_back(uid, b->uid);
+        }
+      }
+      while (_curPairNext < _curPairs.size())
+      {
+        auto const [ua, ub] = _curPairs[_curPairNext++];
+        SceneObject* oa = w->getObjectInstance(ua);
+        SceneObject* ob = w->getObjectInstance(ub);
+        if (oa && ob && oa->which() == eWMO && ob->which() == eWMO && _seenPairs.insert({ ua, ub }).second)
+          if (auto fd = _overlap.checkPair(static_cast<WMOInstance*>(oa), static_cast<WMOInstance*>(ob), settings))
+            _findings.push_back(std::move(*fd));
+        if (_clock.elapsed() >= budgetEnd)
+          return false;
+      }
+    }
     _curX = _curZ = -1;
     _curUids.clear();
+    _curPairs.clear();
+    _curPairNext = 0;
+    _curPairsBuilt = false;
     return true;
   }
 
@@ -730,6 +865,7 @@ namespace Noggit::Ui
       releaseTile(t);
       _inflight.erase(_inflight.begin() + long(i));
       ++_tilesDone;
+      releaseExtraTiles(false);
     }
 
     _progress->setValue(_tilesDone);
@@ -747,12 +883,24 @@ namespace Noggit::Ui
     item->setText(ColKind, MapCheck::kindLabel(f.kind));
     item->setSizeHint(ColKind, QSize(0, 26));
     item->setData(ColKind, Qt::UserRole, f.uid);
-    item->setText(ColModel, fileName(f.model) + QString(" (%1)").arg(f.uid));
-    item->setToolTip(ColModel, QString::fromStdString(f.model + "\n" + f.detail));
+    item->setData(ColKind, Qt::UserRole + 2, f.uid2);
+    item->setData(ColKind, Qt::UserRole + 3, f.pair);
+    if (f.pair)
+    {
+      item->setText(ColModel, fileName(f.model) + QString(" (%1) x ").arg(f.uid) + fileName(f.model2) + QString(" (%1)").arg(f.uid2));
+      item->setToolTip(ColModel, QString::fromStdString(f.model + "\n" + f.model2 + "\n" + f.detail));
+    }
+    else
+    {
+      item->setText(ColModel, fileName(f.model) + QString(" (%1)").arg(f.uid));
+      item->setToolTip(ColModel, QString::fromStdString(f.model + "\n" + f.detail));
+    }
     item->setText(ColTile, QString("%1_%2").arg(f.tileX).arg(f.tileZ));
     item->setData(ColTile, Qt::UserRole + 1, f.tileX * 64 + f.tileZ);
     item->setText(ColPos, QString("%1, %2, %3").arg(wow.x, 0, 'f', 1).arg(wow.y, 0, 'f', 1).arg(wow.z, 0, 'f', 1));
-    if (f.kind == MapCheck::Kind::PartlyFloating)
+    if (f.kind == MapCheck::Kind::DuplicateWmo)
+      item->setText(ColValue, "duplicate");
+    else if (f.kind == MapCheck::Kind::PartlyFloating)
       item->setText(ColValue, QString("%1% hangs, %2 yd").arg(int(std::lround(f.fraction * 100.f))).arg(f.value, 0, 'f', 2));
     else if (f.value >= 999.f)
       item->setText(ColValue, "no ground");
@@ -803,6 +951,31 @@ namespace Noggit::Ui
       row->setSpacing(2);
       // the theme's button padding clips the text in a list row
       actions->setStyleSheet("QPushButton, QToolButton { padding: 0px 4px; margin: 0px; }");
+      if (f.pair)
+      {
+        // a pair has no auto-fix (some overlaps are on purpose): Jump, Select both, Ignore (keyed by the pair)
+        std::uint32_t const uid2 = f.uid2;
+        auto* jump = new QPushButton("Jump", actions);
+        jump->setToolTip("Camera to the deepest intersection point, both WMOs selected");
+        connect(jump, &QPushButton::clicked, this, [this, uid, uid2] { jumpToPair(uid, uid2); });
+        auto* both = new QPushButton("Select both", actions);
+        both->setToolTip("No auto-fix: some overlaps are on purpose. Select both WMOs and move one by hand.");
+        connect(both, &QPushButton::clicked, this, [this, uid, uid2] { selectPair(uid, uid2); });
+        bool const nowIgnored = isIgnored(f);
+        auto* ignButton = new QPushButton(nowIgnored ? "Un-ignore" : "Ignore", actions);
+        ignButton->setToolTip("Ignore this pair (both uids and models, in either order)");
+        connect(ignButton, &QPushButton::clicked, this, [this, uid, uid2, nowIgnored] { ignorePair(uid, uid2, !nowIgnored); });
+        for (QWidget* b : { static_cast<QWidget*>(jump), static_cast<QWidget*>(both), static_cast<QWidget*>(ignButton) })
+          b->setFixedHeight(22);
+        jump->setMinimumWidth(48);
+        both->setMinimumWidth(78);
+        ignButton->setMinimumWidth(70);
+        row->addWidget(jump);
+        row->addWidget(both);
+        row->addWidget(ignButton);
+        _list->setItemWidget(item, ColActions, actions);
+        continue;
+      }
       auto* jump = new QPushButton("Jump", actions);
       jump->setToolTip("Camera to the object and select it");
       connect(jump, &QPushButton::clicked, this, [this, uid] { jumpTo(uid); });
@@ -881,7 +1054,15 @@ namespace Noggit::Ui
 
   void MapCheckPanel::recheck(std::uint32_t uid)
   {
-    _findings.erase(std::remove_if(_findings.begin(), _findings.end(), [uid](auto const& f) { return f.uid == uid; }), _findings.end());
+    // the pairs it is part of are tested again too
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> pairs;
+    for (auto const& f : _findings)
+      if (f.pair && (f.uid == uid || f.uid2 == uid))
+        pairs.emplace_back(f.uid, f.uid2);
+    _findings.erase(std::remove_if(_findings.begin(), _findings.end(), [uid](auto const& f)
+    {
+      return f.uid == uid || (f.pair && f.uid2 == uid);
+    }), _findings.end());
     World* w = world();
     SceneObject* obj = w ? w->getObjectInstance(uid) : nullptr;
     if (!obj)
@@ -890,6 +1071,111 @@ namespace Noggit::Ui
     ctx.gatherAround(obj, 4.f);
     for (auto& f : MapCheck::checkObject(ctx, obj, MapCheck::globalSettings()))
       _findings.push_back(std::move(f));
+    for (auto const& [a, b] : pairs)
+    {
+      SceneObject* oa = w->getObjectInstance(a);
+      SceneObject* ob = w->getObjectInstance(b);
+      if (oa && ob && oa->which() == eWMO && ob->which() == eWMO)
+        if (auto fd = _overlap.checkPair(static_cast<WMOInstance*>(oa), static_cast<WMOInstance*>(ob), MapCheck::globalSettings()))
+          _findings.push_back(std::move(*fd));
+    }
+  }
+
+  MapCheck::Finding const* MapCheckPanel::findPair(std::uint32_t a, std::uint32_t b) const
+  {
+    for (auto const& f : _findings)
+      if (samePair(f, a, b))
+        return &f;
+    return nullptr;
+  }
+
+  void MapCheckPanel::ignorePair(std::uint32_t a, std::uint32_t b, bool ignore)
+  {
+    World* w = world();
+    if (!w)
+      return;
+    for (auto const& f : _findings)
+      if (samePair(f, a, b))
+      {
+        if (ignore)
+          _ignore.addPair(int(w->getMapID()), f.uid, f.model, f.uid2, f.model2, MapCheck::kindId(f.kind));
+        else
+          _ignore.removePair(int(w->getMapID()), f.uid, f.model, f.uid2, f.model2, MapCheck::kindId(f.kind));
+      }
+    _ignore.save();
+    rebuildList();
+  }
+
+  int MapCheckPanel::selectPair(std::uint32_t a, std::uint32_t b)
+  {
+    World* w = world();
+    if (!w)
+      return 0;
+    // object mode first: switching the editing mode clears the selection
+    if ((w->getObjectInstance(a) || w->getObjectInstance(b)) && _view->get_editing_mode() != editing_mode::object)
+      _view->set_editing_mode(editing_mode::object);
+    w->reset_selection();
+    int n = 0;
+    for (std::uint32_t uid : { a, b })
+      if (SceneObject* obj = w->getObjectInstance(uid))
+      {
+        w->add_to_selection(obj);
+        ++n;
+      }
+    auto selection = w->current_selection();
+    emit _view->selectionUpdated(selection);
+    if (auto const* f = findPair(a, b))
+      _status->setText(QString("%1 (%2) x %3 (%4): %5").arg(fileName(f->model)).arg(f->uid).arg(fileName(f->model2)).arg(f->uid2)
+                         .arg(QString::fromStdString(f->detail)));
+    return n;
+  }
+
+  void MapCheckPanel::jumpToPair(std::uint32_t a, std::uint32_t b)
+  {
+    World* w = world();
+    if (!w)
+      return;
+    MapCheck::Finding const* f = findPair(a, b);
+    SceneObject* oa = w->getObjectInstance(a);
+    SceneObject* ob = w->getObjectInstance(b);
+    if (!f && !(oa && ob))
+      return;
+    glm::vec3 target = f ? f->pos : glm::vec3(0.f);
+    float size = 30.f;
+    bool inside = false;   // one box holds the other (a building inside a building): look from close by, inside
+    if (oa && ob)
+    {
+      auto const& ea = oa->getExtents();
+      auto const& eb = ob->getExtents();
+      if (!f)
+        target = ((ea[0] + ea[1]) * 0.5f + (eb[0] + eb[1]) * 0.5f) * 0.5f;
+      size = std::clamp(std::min(glm::length(ea[1] - ea[0]), glm::length(eb[1] - eb[0])), 12.f, 80.f);
+      auto holds = [](std::array<glm::vec3, 2> const& o, std::array<glm::vec3, 2> const& i)
+      {
+        return glm::all(glm::lessThanEqual(o[0], i[0])) && glm::all(glm::greaterThanEqual(o[1], i[1]));
+      };
+      inside = holds(ea, eb) || holds(eb, ea);
+    }
+    float const dist = inside ? size * 0.6f : size, height = inside ? size * 0.15f : size * 0.6f;
+    _view->_camera.position = glm::vec3(target.x, target.y + height, target.z - dist);
+    _view->_camera.yaw(math::degrees(0.f));
+    _view->_camera.pitch(math::degrees(std::atan2(height, dist) * 57.29578f));
+    _view->setCameraDirty();
+    if (selectPair(a, b) < 2)
+    {
+      // the tiles load as the camera arrives: select once both are there (up to 20 s)
+      auto* poll = new QTimer(this);
+      auto tries = std::make_shared<int>(0);
+      connect(poll, &QTimer::timeout, this, [this, poll, tries, a, b]
+      {
+        if (selectPair(a, b) >= 2 || ++*tries > 100)
+        {
+          poll->stop();
+          poll->deleteLater();
+        }
+      });
+      poll->start(200);
+    }
   }
 
   void MapCheckPanel::setShowIgnored(bool on)
@@ -908,7 +1194,7 @@ namespace Noggit::Ui
     if (!w)
       return;
     for (auto const& f : _findings)
-      if (f.uid == uid)
+      if (f.uid == uid && !f.pair)
       {
         if (ignore)
           _ignore.add(int(w->getMapID()), f.uid, f.model, MapCheck::kindId(f.kind));
@@ -924,7 +1210,7 @@ namespace Noggit::Ui
     World* w = world();
     if (!w)
       return false;
-    auto it = std::find_if(_findings.begin(), _findings.end(), [uid](auto const& f) { return f.uid == uid; });
+    auto it = std::find_if(_findings.begin(), _findings.end(), [uid](auto const& f) { return f.uid == uid && !f.pair; });
     SceneObject* obj = w->getObjectInstance(uid);
     if (it == _findings.end() && (fix < 0 || !obj))
     {
@@ -981,7 +1267,7 @@ namespace Noggit::Ui
     std::vector<std::pair<std::uint32_t, MapCheck::FixKind>> todo;
     std::set<std::uint32_t> uids;
     for (auto const& f : _findings)
-      if (!isIgnored(f) && uids.insert(f.uid).second)
+      if (!f.pair && !isIgnored(f) && uids.insert(f.uid).second)   // pairs have no auto-fix
         todo.emplace_back(f.uid, f.fixes.empty() ? MapCheck::FixKind::Rest : f.fixes.front());
     if (todo.empty())
       return 0;
@@ -1007,18 +1293,24 @@ namespace Noggit::Ui
     World* w = world();
     if (!w)
       return 0;
+    // object mode first: switching the editing mode clears the selection
+    if (_view->get_editing_mode() != editing_mode::object)
+      _view->set_editing_mode(editing_mode::object);
     w->reset_selection();
     int n = 0;
     std::set<std::uint32_t> uids;
     for (auto const& f : _findings)
-      if ((_showIgnored->isChecked() || !isIgnored(f)) && uids.insert(f.uid).second)
-        if (SceneObject* obj = w->getObjectInstance(f.uid))
+      if (_showIgnored->isChecked() || !isIgnored(f))
+        for (std::uint32_t uid : { f.uid, f.uid2 })
         {
-          w->add_to_selection(obj);
-          ++n;
+          if ((uid == f.uid2 && !f.pair) || !uids.insert(uid).second)
+            continue;
+          if (SceneObject* obj = w->getObjectInstance(uid))
+          {
+            w->add_to_selection(obj);
+            ++n;
+          }
         }
-    if (n)
-      _view->set_editing_mode(editing_mode::object);
     auto selection = w->current_selection();
     emit _view->selectionUpdated(selection);
     _status->setText(QString("Selected %1 object(s).").arg(n));
