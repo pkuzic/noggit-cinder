@@ -420,6 +420,33 @@ the two snap boxes still choose whether M2s and/or WMOs follow. When it is off, 
 `kindId` / `kindLabel`, and produce `Finding`s in the per-tile pass marked in `MapCheckPanel::processTile`. The list,
 Jump, Ignore (keyed by kind name) and the smoke commands then work unchanged.
 
+## Object IDs (UID)
+
+Every M2 / WMO placement has a unique id (UID). Noggit numbers new objects from a per-map counter, the max UID,
+stored in `<project>/uid.ini` (or in MySQL when the project uses it).
+
+**What the box means.** "Object IDs were renumbered" appears (once per session) when a tile held an object whose ID
+was already taken by another object. It happens when ADTs come from outside this Noggit (another mapper, a
+generator, the ADT porter, a moved map) and the stored counter is lower than the real IDs.
+
+**What Noggit does now.**
+- On entering a map with a stored max UID, and with Settings > "Always check for max UID" on (default), Noggit scans
+  every ADT of the map (on a worker thread, so the window stays usable) and takes the highest ID found. The stored
+  value only ever goes up. About 5-15 s on the 741-tile Everwood map 0; logged as `UID scan of map N: ... ms`.
+  The first new object, or the first clash, waits for the scan to finish.
+- If a clash still happens while tiles load (check turned off, or an ADT changed under Noggit), the first clash
+  scans the map once, raises the counter above every ID and saves it, then gives the clashing object a new ID.
+  The tile is marked changed: save it. New objects will not clash afterwards.
+- Nothing changes on a map whose stored counter is already correct.
+
+**When to use "Fix all UIDs".** Only to renumber the whole map once (duplicates between tiles that you want gone
+for good, or a map built with the old tools): Editor > Force uid check on next opening, then "Fix all UIDs".
+It is slower and rewrites every ADT; the automatic healing above is enough for day-to-day editing.
+
+Smoke commands: `uid_set_stored <n>` (after `map`, before `enter`), `uid_startup_check 0|1`, `uid_max`,
+`uid_wait_scan`, `expect_uid_max_ge <n>`, `expect_uid_max_synced <n>`, `expect_uid_box <n>` (the box is logged and counted in smoke
+mode, never opened), `expect_tiles_changed <n>`.
+
 ## Credits
 
 The voxel field, the terrain seed and the brushes are ported from the Everwood game client's open crates
@@ -555,3 +582,27 @@ chain, hanging, torch, lights/, cloud, smoke, fog, spell, _fx и sky: всё, ч
 **Для будущих проверок** (например, пересечения WMO): id в `MapCheck::checkTypes()`, значение `Kind` с именем в
 `kindId` / `kindLabel` и находки `Finding` в проходе по тайлу, отмеченном в `MapCheckPanel::processTile`. Список,
 Jump, Ignore (по имени вида) и смоук-команды работают без изменений.
+
+## ID объектов (UID)
+
+У каждого M2 / WMO есть уникальный ID (UID). Новые объекты Noggit нумерует от счётчика карты (max UID), который
+хранится в `<project>/uid.ini` (или в MySQL, если проект его использует).
+
+**Что значит окно.** «Object IDs were renumbered» (раз за сессию) появляется, когда на тайле у объекта ID уже занят
+другим объектом. Так бывает, когда ADT пришли не из этого Noggit (другой маппер, генератор, ADT-портер, перенос
+карты), а сохранённый счётчик ниже реальных ID.
+
+**Что теперь делает Noggit.**
+- При входе в карту с сохранённым max UID и включённой настройке «Always check for max UID» (по умолчанию да)
+  Noggit просматривает все ADT карты (в отдельном потоке, окно остаётся живым) и берёт наибольший ID. Сохранённое
+  значение только растёт. Около 5-15 с на карте Everwood из 741 тайла; пишется в лог (`UID scan of map N: ... ms`).
+  Первый новый объект или первый конфликт ждёт конца скана.
+- Если конфликт всё же случился при загрузке тайлов (проверка выключена или ADT изменили снаружи), первый конфликт
+  один раз просматривает карту, поднимает счётчик выше всех ID и сохраняет его, затем даёт объекту новый ID. Тайл
+  помечается изменённым: сохраните его. Новые объекты после этого не конфликтуют.
+- На карте с уже верным счётчиком ничего не меняется.
+
+**Когда нужен «Fix all UIDs».** Только чтобы один раз перенумеровать всю карту (дубли между тайлами, которые нужно
+убрать насовсем, или карта от старых инструментов): Editor > Force uid check on next opening, затем «Fix all UIDs».
+Это медленнее и переписывает все ADT; для обычной работы хватает автоматического исправления.
+

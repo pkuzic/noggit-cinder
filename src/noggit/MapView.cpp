@@ -74,6 +74,7 @@
 #include <noggit/tools/MinimapTool.hpp>
 #include <noggit/tools/StampTool.hpp>
 #include <noggit/tools/EverwoodTool.hpp>
+#include <noggit/everwood/EverwoodSmoke.hpp>
 #include <noggit/ui/MapCheckPanel.hpp>
 #include <noggit/project/CurrentProject.hpp>
 #include <noggit/tools/LightTool.hpp>
@@ -2846,6 +2847,10 @@ void MapView::initializeGL()
   {
     _world->mapIndex.searchMaxUID();
   }
+  else if (_uid_fix == uid_fix_mode::max_uid_background)
+  {
+    _world->mapIndex.startMaxUIDScan();
+  }
   else if (_uid_fix == uid_fix_mode::fix_all_fail_on_model_loading_error)
   {
     auto result = _world->mapIndex.fixUIDs (_world.get(), true);
@@ -3054,12 +3059,21 @@ void MapView::paintGL()
     // Not from inside paintGL: a modal box runs a nested event loop that repaints this widget mid-paint.
     QTimer::singleShot(0, this, [this]
     {
-      QMessageBox::critical( this
-          , "UID ALREADY IN USE"
-          , "Please enable 'Always check for max UID', mysql uid store or synchronize your "
-            "uid.ini file if you're sharing the map between several mappers.\n\n"
-            "Use 'Editor > Force uid check on next opening' to fix the issue."
-      );
+      char const* const text =
+          "Some objects on this map had IDs that were already taken (the map was edited outside this Noggit). "
+          "Noggit gave them new IDs and raised the map's ID counter, so new objects won't clash. "
+          "Save the changed tiles.\n\n"
+          "To renumber the whole map once, use Editor > Force uid check on next opening, then choose 'Fix all UIDs'.";
+
+      if (Noggit::Everwood::smokeEnabled())
+      {
+        // an unattended run can't click a modal box: log it and count it
+        ++Noggit::Everwood::smokeUidBoxCount();
+        Log << "UID box: " << text << std::endl;
+        return;
+      }
+
+      QMessageBox::warning(this, "Object IDs were renumbered", text);
     });
   }
 

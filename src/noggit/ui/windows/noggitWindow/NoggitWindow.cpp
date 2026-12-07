@@ -265,23 +265,19 @@ namespace Noggit::Ui::Windows
       || uid_storage::hasMaxUIDStored(world_map_id)
        )
     {
-
+      // The stored max UID is only a hint: ADTs that come from outside this Noggit hold higher ids.
+      // With 'Always check for max UID' (default on) every ADT is scanned and the stored value only ever goes up.
       getWorld()->mapIndex.loadMaxUID();
-      enterMapAt(pos, camera_pitch, camera_yaw, uid_fix_mode::none, from_bookmark);
-    }
-    // old if no mysql block
-    /*
-    if (uid_storage::hasMaxUIDStored(world_map_id))
-    {
+
       if (settings.value("uid_startup_check", true).toBool())
       {
-        enterMapAt(pos, camera_pitch, camera_yaw, uid_fix_mode::max_uid, from_bookmark);
-      } else
+        enterMapAt(pos, camera_pitch, camera_yaw, uid_fix_mode::max_uid_background, from_bookmark);
+      }
+      else
       {
-        getWorld()->mapIndex.loadMaxUID();
         enterMapAt(pos, camera_pitch, camera_yaw, uid_fix_mode::none, from_bookmark);
       }
-    }*/
+    }
     else
     {
       auto uid_fix_window(new UidFixWindow(pos, camera_pitch, camera_yaw));

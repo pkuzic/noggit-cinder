@@ -22,6 +22,8 @@
 #include <QRegExp>
 #include <QFile>
 
+#include <chrono>
+#include <vector>
 #include <forward_list>
 #include <sstream>
 
@@ -787,8 +789,73 @@ void MapIndex::setUnloadInterval(int value)
 
 uint32_t MapIndex::newGUID()
 {
+  waitForMaxUIDScan();
   std::unique_lock<std::mutex> lock (_mutex);
+  return newGUID_locked();
+}
 
+void MapIndex::waitForMaxUIDScan()
+{
+  if (_uid_scanned.load())
+    return;
+
+  std::lock_guard<std::mutex> scan_lock (_uid_scan_mutex);
+  if (_uid_scan_thread.joinable())
+    _uid_scan_thread.join();
+}
+
+void MapIndex::mergeScannedGUID(uint32_t scanned)
+{
+  {
+    std::lock_guard<std::mutex> lock (_mutex);
+    // the stored value never decreases: take the max of the stored one, the one in memory and the scan
+    highestGUID = std::max({highestGUID, uid_storage::getMaxUID (_map_id), scanned});
+  }
+  saveMaxUID(); // one write for the scan
+  _uid_scanned = true;
+}
+
+void MapIndex::startMaxUIDScan()
+{
+  std::lock_guard<std::mutex> scan_lock (_uid_scan_mutex);
+  if (_uid_scanned.load() || _uid_scan_thread.joinable())
+    return;
+
+  _uid_scan_thread = std::thread ([this] { mergeScannedGUID (scanHighestGUIDOfAllTiles()); });
+}
+
+MapIndex::~MapIndex()
+{
+  if (_uid_scan_thread.joinable())
+    _uid_scan_thread.join();
+}
+
+uint32_t MapIndex::newGUIDAfterClash(uint32_t clashing_uid)
+{
+  // Runs on tile-loading threads, with the instance storage mutex held (lock order: storage -> _uid_scan_mutex -> _mutex;
+  // nothing takes them the other way round). The scan runs once; concurrent clashes wait for it, then all hand out ids.
+  if (!_uid_scanned.load())
+  {
+    std::lock_guard<std::mutex> scan_lock (_uid_scan_mutex);
+    if (_uid_scan_thread.joinable())
+    {
+      _uid_scan_thread.join(); // the startup scan is already running: it does the healing
+    }
+    if (!_uid_scanned.load())
+    {
+      mergeScannedGUID (scanHighestGUIDOfAllTiles());
+      Log << "UID clash on map " << _map_id << ": raised the max UID to " << highestGUID << std::endl;
+    }
+  }
+
+  std::unique_lock<std::mutex> lock (_mutex);
+  if (!Noggit::Mods::isReservedUid(clashing_uid))
+    highestGUID = std::max(highestGUID, clashing_uid);
+  return newGUID_locked();
+}
+
+uint32_t MapIndex::newGUID_locked()
+{
   QSettings settings;
 
   if (settings.value ("project/mysql/enabled", false).toBool())
@@ -1123,8 +1190,11 @@ uid_fix_status MapIndex::fixUIDs (World* world, bool cancel_on_model_loading_err
   return loading_error ? uid_fix_status::done_with_errors : uid_fix_status::done;
 }
 
-void MapIndex::searchMaxUID()
+uint32_t MapIndex::scanHighestGUIDOfAllTiles() const
 {
+  auto const t0 = std::chrono::steady_clock::now();
+  std::vector<std::string> files;
+
   for (int z = 0; z < 64; ++z)
   {
     for (int x = 0; x < 64; ++x)
@@ -1143,11 +1213,32 @@ void MapIndex::searchMaxUID()
         continue;
       }
 
-      highestGUID = std::max(highestGUID, getHighestGUIDFromFile(filename.str()));
+      files.push_back(filename.str());
     }
   }
 
-  saveMaxUID();
+  // Reading an ADT (archive lookup + decompression) dominates; spreading the files over threads measured no faster
+  // (the archive reads serialise), so this is one pass. Callers that must not block run it on a worker.
+  uint32_t highest = 0;
+  for (std::string const& file : files)
+  {
+    highest = std::max(highest, getHighestGUIDFromFile(file));
+  }
+  int const tiles = static_cast<int>(files.size());
+
+  Log << "UID scan of map " << _map_id << ": " << tiles << " ADTs, highest " << highest << ", "
+      << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() << " ms" << std::endl;
+  return highest;
+}
+
+void MapIndex::searchMaxUID()
+{
+  std::lock_guard<std::mutex> scan_lock (_uid_scan_mutex);
+
+  if (_uid_scan_thread.joinable())
+    _uid_scan_thread.join();
+
+  mergeScannedGUID (scanHighestGUIDOfAllTiles());
 }
 
 void MapIndex::saveMaxUID()

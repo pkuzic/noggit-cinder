@@ -84,7 +84,7 @@ namespace Noggit
     // the uid is already used for another model/wmo, use a new one
     LogDebug << "UID " << uid << " is already in use (" << instance.model->file_key().stringRepr() << ")" << std::endl;
     _uid_duplicates_found = true;
-    instance.uid = _world->mapIndex.newGUID();
+    instance.uid = _world->mapIndex.newGUIDAfterClash(uid);
 
     return unsafe_add_model_instance_no_world_upd(std::move(instance), action);
   }
@@ -142,7 +142,7 @@ namespace Noggit
     // the uid is already used for another model/wmo, use a new one
     LogDebug << "UID " << uid << " is already in use (" << instance.wmo->file_key().stringRepr() << ")" << std::endl;
     _uid_duplicates_found = true;
-    instance.uid = _world->mapIndex.newGUID();
+    instance.uid = _world->mapIndex.newGUIDAfterClash(uid);
 
     return unsafe_add_wmo_instance_no_world_upd(std::move(instance), action);
   }

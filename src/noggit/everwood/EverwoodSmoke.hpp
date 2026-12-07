@@ -23,5 +23,8 @@ namespace Noggit::Everwood
   // Replaces the project selection window: runs the script, then ends the process with its result.
   void smokeStart(Noggit::Application::NoggitApplication* application);
 
+  // Smoke mode logs the UID-clash box instead of opening it; this counts how often it would have opened.
+  int& smokeUidBoxCount();
+
   class SmokeRunner;
 }

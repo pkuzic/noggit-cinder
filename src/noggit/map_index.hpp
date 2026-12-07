@@ -8,9 +8,11 @@
 #include <noggit/TileIndex.hpp>
 #include <noggit/ContextObject.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <thread>
 
 
 enum class uid_fix_status
@@ -201,10 +203,17 @@ public:
   bool sort_models_by_size_class() const;
   void set_sort_models_by_size_class(bool state);
 
+  ~MapIndex();
   uint32_t newGUID();
+  // A loading tile clashed on clashing_uid: heals the counter once per session (scan of every ADT), then hands out an id.
+  uint32_t newGUIDAfterClash(uint32_t clashing_uid);
 
   uid_fix_status fixUIDs (World*, bool);
   void searchMaxUID();
+  // Same scan on a worker thread (startup check): the first newGUID / clash waits for it, nothing else does.
+  void startMaxUIDScan();
+  void waitForMaxUIDScan(); // blocks until a running startup scan has merged its result
+  uint32_t maxUIDInMemory() const { return highestGUID; }
   void saveMaxUID();
   void loadMaxUID();
 
@@ -261,6 +270,13 @@ private:
   bool autoheight;
 
   uint32_t highestGUID;
+  // true once highestGUID is known to be above every id in the map's ADTs (startup scan or first clash)
+  std::atomic<bool> _uid_scanned {false};
+  std::mutex _uid_scan_mutex;
+  uint32_t scanHighestGUIDOfAllTiles() const;
+  void mergeScannedGUID(uint32_t scanned);
+  std::thread _uid_scan_thread;
+  uint32_t newGUID_locked();
 
   MPHD mphd;
 

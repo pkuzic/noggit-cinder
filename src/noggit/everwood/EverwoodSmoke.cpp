@@ -85,6 +85,12 @@ namespace Noggit::Everwood
     using clock = std::chrono::steady_clock;
   }
 
+  int& smokeUidBoxCount()
+  {
+    static int count = 0;
+    return count;
+  }
+
   bool smokeEnabled()
   {
     return !scriptPath().isEmpty();
@@ -457,6 +463,73 @@ namespace Noggit::Everwood
           + (mod->error.empty() ? "" : " last error: " + mod->error));
         for (auto const& l : mod->log)
           report("  log: " + l);
+      }
+      else if (cmd == "uid_set_stored")
+      {
+        // uid_set_stored <n>: the map's stored max UID (uid.ini) becomes <n>; run it after `map`, before `enter`
+        uid_storage::saveMaxUID(_map_id, a.value(1).toUInt());
+        report("stored max uid set to " + a.value(1).toStdString());
+      }
+      else if (cmd == "uid_startup_check")
+      {
+        // uid_startup_check <0|1>: the 'Always check for max UID' setting (the harness starts with it off)
+        QSettings settings;
+        settings.setValue("uid_startup_check", a.value(1).toInt() != 0);
+        report("uid_startup_check " + a.value(1).toStdString());
+      }
+      else if (cmd == "uid_wait_scan")
+      {
+        // uid_wait_scan: waits for the startup max-UID scan (it runs on a worker) and reports the counter
+        World* world = _view ? _view->getWorld() : nullptr;
+        if (!world)
+        {
+          expect(false, "uid_wait_scan needs an open map");
+          return;
+        }
+        world->mapIndex.waitForMaxUIDScan();
+        report("uid scan done, max uid " + std::to_string(world->mapIndex.maxUIDInMemory()));
+      }
+      else if (cmd == "uid_max" || cmd == "expect_uid_max_ge" || cmd == "expect_uid_max_synced" || cmd == "expect_uid_box"
+               || cmd == "expect_tiles_changed")
+      {
+        World* world = _view ? _view->getWorld() : nullptr;
+        if (!world)
+        {
+          expect(false, cmd.toStdString() + " needs an open map");
+          return;
+        }
+        uint32_t const mem = world->mapIndex.maxUIDInMemory();
+        uint32_t const stored = uid_storage::getMaxUID(world->getMapID());
+        if (cmd == "uid_max")
+        {
+          report("uid max memory " + std::to_string(mem) + " stored " + std::to_string(stored));
+        }
+        else if (cmd == "expect_uid_max_ge")
+        {
+          // expect_uid_max_ge <n>: both the in-memory and the stored max UID are >= n
+          uint32_t const n = a.value(1).toUInt();
+          expect(mem >= n && stored >= n, "uid max memory " + std::to_string(mem) + " stored " + std::to_string(stored) + " >= " + std::to_string(n));
+        }
+        else if (cmd == "expect_uid_max_synced")
+        {
+          // expect_uid_max_synced <n>: memory == stored == n (nothing changed the counter)
+          uint32_t const n = a.value(1).toUInt();
+          expect(mem == n && stored == n, "uid max memory " + std::to_string(mem) + " stored " + std::to_string(stored) + " == " + std::to_string(n));
+        }
+        else if (cmd == "expect_uid_box")
+        {
+          // expect_uid_box <n>: the UID-clash box would have opened n times
+          expect(smokeUidBoxCount() == a.value(1).toInt(), "uid box count " + std::to_string(smokeUidBoxCount()) + " vs " + a.value(1).toStdString());
+        }
+        else
+        {
+          // expect_tiles_changed <n>: loaded tiles with unsaved changes
+          int changed = 0;
+          for (MapTile* tile : world->mapIndex.loaded_tiles())
+            if (tile->changed.load())
+              ++changed;
+          expect(changed == a.value(1).toInt(), "tiles changed " + std::to_string(changed) + " vs " + a.value(1).toStdString());
+        }
       }
       else if (cmd == "expect_file")
       {
