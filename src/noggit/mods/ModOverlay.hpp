@@ -65,7 +65,26 @@ namespace Noggit::Mods
     // The mod stopped / reloaded: drop a pending drag that points at it.
     void forgetMod(Mod* mod);
 
+    // Where the gizmo was drawn last frame, in ImGui display pixels (the map view's widget coordinates):
+    // its centre and the screen direction of each world axis (X, Y up, Z). Read by the smoke harness to drag it.
+    struct GizmoScreen
+    {
+      bool valid = false;
+      glm::vec2 center{0.f};
+      glm::vec2 axis_dir[3];
+      glm::vec2 display{0.f};
+      glm::vec2 mouse{0.f};
+      bool mouse_down = false;
+      bool over = false;
+      bool using_ = false;
+      unsigned frames = 0;
+      int vtx_added = 0;   // vertices the last Manipulate drew (0 = nothing visible)
+      bool begin_frame = false;
+    };
+    GizmoScreen const& gizmoScreen() const { return _gizmo_screen; }
+
   private:
+    GizmoScreen _gizmo_screen;
     Noggit::Rendering::Primitives::Sphere _sphere;
     Noggit::Rendering::Primitives::Line _line;
 

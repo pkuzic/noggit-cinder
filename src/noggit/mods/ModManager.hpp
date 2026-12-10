@@ -147,6 +147,7 @@ namespace Noggit::Mods
     void forgetOverlayMod(Mod* mod);
     void renderWorldOverlayImGui(MapView* view, glm::mat4 const& model_view, glm::mat4 const& projection, bool begin_frame_needed);
     void unloadOverlayGL();
+    ModOverlayRenderer const& overlayRenderer() const { return _overlay_renderer; }
 
     // Smoke-test hook: the next mod.pick_file answers this path instead of opening the (native) dialog.
     void setNextPickedFile(std::filesystem::path const& p) { _next_pick = p; }

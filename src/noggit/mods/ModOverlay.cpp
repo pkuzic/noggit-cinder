@@ -207,6 +207,7 @@ namespace Noggit::Mods
         on_transform(mod, done, done.pos, done.o);
     };
 
+    _gizmo_screen.valid = false;
     if (!target_mod || !target_marker)
     {
       finish_drag();
@@ -219,14 +220,44 @@ namespace Noggit::Mods
     glm::mat4 proj = projection;
 
     ImGuizmo::SetID(MOD_OVERLAY_GIZMO_ID);
-    ImGuizmo::SetDrawlist();
     ImGuizmo::SetOrthographic(false);
     ImGuizmo::SetScaleGizmoAxisLock(true);
     if (begin_frame_needed)
       ImGuizmo::BeginFrame();
+    // Draw on the full-screen foreground list. SetDrawlist() alone takes the CURRENT window's list - MapView's
+    // off-screen "Gizmo" host window at (-100,-100) - whose clip rect hid the arrows (they still took clicks).
+    ImGuizmo::SetDrawlist(ImGui::GetForegroundDrawList());
+    _gizmo_screen.begin_frame = begin_frame_needed;
 
     ImGuiIO& io = ImGui::GetIO();
     ImGuizmo::SetRect(0, 0, io.DisplaySize.x, io.DisplaySize.y);
+
+    {
+      auto to_screen = [&](glm::vec3 const& p, glm::vec2& out) -> bool
+      {
+        glm::vec4 const c = proj * mv * glm::vec4(p, 1.f);
+        if (c.w <= 1e-4f)
+          return false;
+        out = glm::vec2((c.x / c.w * 0.5f + 0.5f) * io.DisplaySize.x, (0.5f - c.y / c.w * 0.5f) * io.DisplaySize.y);
+        return true;
+      };
+      glm::vec2 center;
+      if (to_screen(target_marker->pos, center))
+      {
+        _gizmo_screen.valid = true;
+        _gizmo_screen.center = center;
+        _gizmo_screen.display = glm::vec2(io.DisplaySize.x, io.DisplaySize.y);
+        for (int i = 0; i < 3; ++i)
+        {
+          glm::vec3 axis(0.f);
+          axis[i] = 1.f;
+          glm::vec2 tip;
+          _gizmo_screen.axis_dir[i] = glm::vec2(0.f);
+          if (to_screen(target_marker->pos + axis, tip) && glm::length(tip - center) > 1e-4f)
+            _gizmo_screen.axis_dir[i] = glm::normalize(tip - center);
+        }
+      }
+    }
 
     glm::mat4 obj = glm::translate(glm::mat4(1.f), target_marker->pos);
     obj = glm::rotate(obj, target_marker->o, glm::vec3(0.f, 1.f, 0.f));
@@ -235,7 +266,15 @@ namespace Noggit::Mods
     ImGuizmo::OPERATION const op =
       (target_mod->overlay->gizmo_mode == "rotate") ? ImGuizmo::ROTATE : ImGuizmo::TRANSLATE;
 
+    ImDrawList* const fg = ImGui::GetForegroundDrawList();
+    int const vtx_before = fg->VtxBuffer.Size;
     bool const changed = ImGuizmo::Manipulate(&mv[0][0], &proj[0][0], op, ImGuizmo::WORLD, &obj[0][0], &delta[0][0], nullptr);
+    _gizmo_screen.vtx_added = fg->VtxBuffer.Size - vtx_before;
+    _gizmo_screen.mouse = glm::vec2(io.MousePos.x, io.MousePos.y);
+    _gizmo_screen.mouse_down = io.MouseDown[0];
+    _gizmo_screen.over = ImGuizmo::IsOver();
+    _gizmo_screen.using_ = ImGuizmo::IsUsing();
+    ++_gizmo_screen.frames;
     if (!ImGuizmo::IsUsing())
     {
       finish_drag();

@@ -26,6 +26,11 @@ namespace QtImGui {
 
 namespace {
 
+// Test hook (Everwood smoke harness): when set, ImGui reads this widget-local mouse position instead of the OS
+// cursor, so scripted mouse events can drive ImGui widgets/gizmos without moving the user's real mouse.
+bool g_TestMouseOn = false;
+QPoint g_TestMousePos;
+
 QHash<int, ImGuiKey> keyMap = {
     { Qt::Key_Tab, ImGuiKey_Tab },
     { Qt::Key_Left, ImGuiKey_LeftArrow },
@@ -303,7 +308,11 @@ void ImGuiRenderer::newFrame()
 
     // Setup inputs
     // (we already got mouse wheel, keyboard keys & characters from glfw callbacks polled in glfwPollEvents())
-    if (m_window->isActive())
+    if (g_TestMouseOn)
+    {
+        io.MousePos = ImVec2(g_TestMousePos.x(), g_TestMousePos.y());
+    }
+    else if (m_window->isActive())
     {
         auto pos = m_window->mapFromGlobal(QCursor::pos());
         io.MousePos = ImVec2(pos.x(), pos.y());   // Mouse position in screen coordinates (set to -1,-1 if no mouse / on another screen, etc.)
@@ -335,6 +344,12 @@ void ImGuiRenderer::onMousePressedChange(QMouseEvent *event)
     g_MousePressed[0] = event->buttons() & Qt::LeftButton;
     g_MousePressed[1] = event->buttons() & Qt::RightButton;
     g_MousePressed[2] = event->buttons() & Qt::MiddleButton;
+}
+
+void setTestMousePos(bool on, int x, int y)
+{
+    g_TestMouseOn = on;
+    g_TestMousePos = QPoint(x, y);
 }
 
 void ImGuiRenderer::onWheel(QWheelEvent *event)

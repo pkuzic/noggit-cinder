@@ -26,6 +26,7 @@
 #include <noggit/application/Configuration/NoggitApplicationConfiguration.hpp>
 #include <noggit/Log.h>
 #include <noggit/mods/ModManager.hpp>
+#include <external/qtimgui/QtImGui.h>
 #include <noggit/MapHeaders.h>
 #include <noggit/MapView.h>
 #include <noggit/World.h>
@@ -614,6 +615,8 @@ namespace Noggit::Everwood
     void mouse(QEvent::Type type, int x, int y, Qt::MouseButton button, Qt::MouseButtons held)
     {
       QPointF const pos(x, y);
+      // ImGui (gizmos) polls the OS cursor; point it at the scripted position instead (never moves the real mouse).
+      QtImGui::setTestMousePos(true, x, y);
       QMouseEvent event(type, pos, pos, _view->mapToGlobal(pos.toPoint()), button, held, Qt::NoModifier);
       QApplication::sendEvent(_view, &event);
     }
@@ -1701,6 +1704,78 @@ namespace Noggit::Everwood
           hit->click();
         QApplication::processEvents();
       }
+      else if (cmd == "gizmo_press" || cmd == "gizmo_move" || cmd == "gizmo_info")
+      {
+        // gizmo_press <axis 0|1|2> <radius px>: press the left button on a mod overlay gizmo's world axis handle, radius
+        //   px from its centre along that axis' screen direction (what a mouse press on the arrow does).
+        // gizmo_move <px>: move the held mouse px further along the pressed axis (send several, with waits, for frames).
+        // gizmo_info: report the gizmo's screen centre and axis directions.
+        auto const& g = Noggit::Mods::ModManager::instance().overlayRenderer().gizmoScreen();
+        if (!g.valid)
+          expect(false, cmd.toStdString() + ": no mod overlay gizmo on screen");
+        else if (cmd == "gizmo_info")
+        {
+          char buf[384];
+          std::snprintf(buf, sizeof(buf), "gizmo centre %.1f,%.1f display %.0fx%.0f X %.2f,%.2f Y %.2f,%.2f Z %.2f,%.2f"
+            " | imgui mouse %.0f,%.0f down %d over %d using %d frames %u vtx %d begin_frame %d",
+            g.center.x, g.center.y, g.display.x, g.display.y, g.axis_dir[0].x, g.axis_dir[0].y, g.axis_dir[1].x,
+            g.axis_dir[1].y, g.axis_dir[2].x, g.axis_dir[2].y, g.mouse.x, g.mouse.y, int(g.mouse_down), int(g.over),
+            int(g.using_), g.frames, g.vtx_added, int(g.begin_frame));
+          report(buf);
+        }
+        else if (cmd == "gizmo_press")
+        {
+          _gizmo_axis = std::clamp(a.value(1).toInt(), 0, 2);
+          glm::vec2 const p = g.center + g.axis_dir[_gizmo_axis] * a.value(2).toFloat();
+          _gizmo_at = p;
+          // Hover only: ImGuizmo must draw a frame with the axis under the mouse before the press (gizmo_down,
+          // after a wait) - MapView hands a press to the gizmo only when ImGuizmo::IsOver() from the last frame.
+          mouse(QEvent::MouseMove, int(p.x), int(p.y), Qt::NoButton, Qt::NoButton);
+          _view->update();
+          char buf[96];
+          std::snprintf(buf, sizeof(buf), "gizmo_press (hover) axis %d at %.0f,%.0f", _gizmo_axis, p.x, p.y);
+          report(buf);
+        }
+        else
+        {
+          // Keep moving along the direction the press used (the gizmo itself moves with the drag).
+          _gizmo_at += g.axis_dir[_gizmo_axis] * a.value(1).toFloat();
+          mouse(QEvent::MouseMove, int(_gizmo_at.x), int(_gizmo_at.y), Qt::NoButton, _held);
+          _view->update();
+        }
+      }
+      else if (cmd == "gizmo_press_xy" || cmd == "gizmo_move_xy")
+      {
+        // gizmo_press_xy <dx> <dy>: hover dx,dy px from the gizmo centre (a plane handle); gizmo_down presses there.
+        // gizmo_move_xy <dx> <dy>: move the (held) mouse by dx,dy px.
+        auto const& g = Noggit::Mods::ModManager::instance().overlayRenderer().gizmoScreen();
+        glm::vec2 const d(a.value(1).toFloat(), a.value(2).toFloat());
+        if (cmd == "gizmo_press_xy")
+        {
+          if (!g.valid)
+          {
+            expect(false, "gizmo_press_xy: no mod overlay gizmo on screen");
+            return true;
+          }
+          _gizmo_at = g.center + d;
+        }
+        else
+          _gizmo_at += d;
+        mouse(QEvent::MouseMove, int(_gizmo_at.x), int(_gizmo_at.y), Qt::NoButton, _held);
+        _view->update();
+      }
+      else if (cmd == "gizmo_down")
+      {
+        _held = Qt::LeftButton;
+        mouse(QEvent::MouseButtonPress, int(_gizmo_at.x), int(_gizmo_at.y), Qt::LeftButton, _held);
+        _view->update();
+      }
+      else if (cmd == "gizmo_release")
+      {
+        _held = Qt::NoButton;
+        mouse(QEvent::MouseButtonRelease, int(_gizmo_at.x), int(_gizmo_at.y), Qt::LeftButton, _held);
+        _view->update();
+      }
       else if (cmd == "dock_shot")
       {
         // dock_shot <png> <dock title>: saves the visible dock widget (docked or floating) with that title.
@@ -2540,6 +2615,8 @@ namespace Noggit::Everwood
     int _map_id = 0;
     int _last_area = 0;
     Qt::MouseButtons _held = Qt::NoButton;
+    int _gizmo_axis = 0;
+    glm::vec2 _gizmo_at{0.f};
     std::size_t _realPresses = 0;
     std::size_t _realOther = 0;
     float _scratch = 0.f;
