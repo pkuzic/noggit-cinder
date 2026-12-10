@@ -2963,7 +2963,9 @@ void MapView::paintGL()
 
   _last_update = now;
 
-  if (_gizmo_on.get() && (_world->has_selection() || get_editing_mode() == editing_mode::light))
+  bool const run_world_gizmo = _world->has_selection() || get_editing_mode() == editing_mode::light;
+  bool const run_mod_gizmo = Noggit::Mods::ModManager::instance().hasOverlayGizmo();
+  if ((_gizmo_on.get() && run_world_gizmo) || run_mod_gizmo)
   {
     ImGui::SetCurrentContext(_imgui_context);
     QtImGui::newFrame();
@@ -2974,28 +2976,37 @@ void MapView::paintGL()
     ImGui::Begin("Gizmo", &is_open, ImGuiWindowFlags_::ImGuiWindowFlags_NoTitleBar
                                                 | ImGuiWindowFlags_::ImGuiWindowFlags_NoBackground);
 
-    // auto mv = model_view();
-    // auto proj = projection();
-
-    // Object transform gizmo only when there's a real World selection; a selected SKY
-    // (light tool) is a Skies-level selection, so guard this against an empty selection.
-    if (_world->has_selection())
+    bool gizmo_frame_begun = false;
+    if (_gizmo_on.get() && run_world_gizmo)
     {
-      _transform_gizmo.setCurrentGizmoOperation(_gizmo_operation);
-      _transform_gizmo.setCurrentGizmoMode(_gizmo_mode);
-      _transform_gizmo.setUseMultiselectionPivot(activeTool()->useMultiselectionPivot());
+      // Object transform gizmo only when there's a real World selection; a selected SKY
+      // (light tool) is a Skies-level selection, so guard this against an empty selection.
+      if (_world->has_selection())
+      {
+        _transform_gizmo.setCurrentGizmoOperation(_gizmo_operation);
+        _transform_gizmo.setCurrentGizmoMode(_gizmo_mode);
+        _transform_gizmo.setUseMultiselectionPivot(activeTool()->useMultiselectionPivot());
 
-      auto pivot = _world->multi_select_pivot().has_value() ?
-          _world->multi_select_pivot().value() : glm::vec3(0.f, 0.f, 0.f);
+        auto pivot = _world->multi_select_pivot().has_value() ?
+            _world->multi_select_pivot().value() : glm::vec3(0.f, 0.f, 0.f);
 
-      _transform_gizmo.setMultiselectionPivot(pivot);
+        _transform_gizmo.setMultiselectionPivot(pivot);
 
-      _transform_gizmo.handleTransformGizmo(this, _world->current_selection(), _model_view, _projection);
+        _transform_gizmo.handleTransformGizmo(this, _world->current_selection(), _model_view, _projection);
+        gizmo_frame_begun = true;
+      }
+
+      // _world->update_selection_pivot();
+      // LightTool::renderImGui early-returns when no sky is selected.
+      activeTool()->renderImGui(_gizmo_mode, _gizmo_operation);
+      if (get_editing_mode() == editing_mode::area_trigger)
+        gizmo_frame_begun = true;
     }
 
-    // _world->update_selection_pivot();
-    // LightTool::renderImGui early-returns when no sky is selected.
-    activeTool()->renderImGui(_gizmo_mode, _gizmo_operation);
+    if (run_mod_gizmo)
+    {
+      Noggit::Mods::ModManager::instance().renderWorldOverlayImGui(this, _model_view, _projection, !gizmo_frame_begun);
+    }
 
     ImGui::End();
 
@@ -3111,6 +3122,7 @@ MapView::~MapView()
   if (has_current_context)
   {
     OpenGL::context::scoped_setter const _ (::gl, context());
+    Noggit::Mods::ModManager::instance().unloadOverlayGL();
     delete _texBrush;
     delete _viewport_overlay_ui;
 
@@ -3880,6 +3892,8 @@ void MapView::draw_map()
                 , renderParams
                 );
 
+  Noggit::Mods::ModManager::instance().drawWorldOverlays(_model_view, _projection, _world->getRenderContext());
+
   // reset after each world::draw call
   _camera_moved_since_last_draw = false;
 }
@@ -4223,6 +4237,13 @@ void MapView::mousePressEvent(QMouseEvent* event)
   makeCurrent();
   OpenGL::context::scoped_setter const _(::gl, context());
 
+  // A click on a mod's overlay marker (or a mod's armed ground pick) goes to the mod, never to the active tool.
+  if (event->button() == Qt::LeftButton && !ImGuizmo::IsUsing() && !ImGuizmo::IsOver()
+    && Noggit::Mods::ModManager::instance().overlayMousePress(this, intersect_ray()))
+  {
+    return;
+  }
+
   activeTool()->onMousePress({
       .button = event->button(),
       .mouse_position = event->pos(),
@@ -4295,6 +4316,12 @@ void MapView::mouseReleaseEvent (QMouseEvent* event)
 {
   makeCurrent();
   OpenGL::context::scoped_setter const _(::gl, context());
+
+  if (event->button() == Qt::LeftButton
+    && Noggit::Mods::ModManager::instance().overlayMouseRelease(this, intersect_ray(), _mod_shift_down, _mod_ctrl_down, _mod_alt_down))
+  {
+    return;
+  }
 
   activeTool()->onMouseRelease(
   {

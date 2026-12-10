@@ -9,8 +9,12 @@
 #include <noggit/ModelInstance.h>
 #include <noggit/SceneObject.hpp>
 #include <noggit/Selection.h>
+#include <noggit/TileIndex.hpp>
 #include <noggit/WMOInstance.h>
 #include <noggit/World.h>
+#include <noggit/map_index.hpp>
+#include <noggit/MapTile.h>
+#include <external/glm/gtc/constants.hpp>
 #include <noggit/application/NoggitApplication.hpp>
 #include <noggit/object_paste_params.hpp>
 #include <opengl/context.hpp>
@@ -576,6 +580,226 @@ namespace Noggit::Mods
         throw;
       }
     }
+
+    glm::vec4 toColor4(sol::object const& o, glm::vec4 const& def)
+    {
+      if (!o.valid() || o.get_type() != sol::type::table)
+        return def;
+      sol::table t = o.as<sol::table>();
+      auto getc = [&](char const* k, int i, float fb) -> float
+      {
+        if (sol::optional<float> a = t[k]) return *a;
+        if (sol::optional<float> b = t[i]) return *b;
+        return fb;
+      };
+      return glm::vec4(getc("r", 1, def.r), getc("g", 2, def.g), getc("b", 3, def.b), getc("a", 4, def.a));
+    }
+
+    void invalidateMapView()
+    {
+      if (MapView* view = ModManager::instance().mapView())
+        view->invalidate();
+    }
+
+    ModOverlayState& ensureOverlay(Mod& mod)
+    {
+      if (!mod.overlay)
+        mod.overlay = std::make_shared<ModOverlayState>();
+      return *mod.overlay;
+    }
+
+    PanelButton parsePanelButton(sol::table const& t)
+    {
+      PanelButton b;
+      b.id = t.get_or("id", std::string());
+      b.label = t.get_or("label", b.id);
+      b.type = t.get_or("type", std::string("button"));
+      b.checked = t.get_or("checked", false);
+      b.enabled = t.get_or("enabled", true);
+      b.primary = t.get_or("primary", false);
+      b.danger = t.get_or("danger", false);
+      return b;
+    }
+
+    PanelField parsePanelField(sol::table const& t)
+    {
+      PanelField f;
+      f.id = t.get_or("id", std::string());
+      f.label = t.get_or("label", f.id);
+      f.kind = t.get_or("kind", std::string("text"));
+      sol::object v = t["value"];
+      if (v.valid() && v.get_type() == sol::type::string)
+        f.value = v.as<std::string>();
+      else if (v.valid() && v.get_type() == sol::type::number)
+        f.value = QString::number(v.as<double>(), 'g', 10).toStdString();
+      else if (v.valid() && v.get_type() == sol::type::boolean)
+        f.checked = v.as<bool>();
+      if (f.kind == "checkbox")
+        f.checked = t.get_or("checked", f.checked);
+      f.placeholder = t.get_or("placeholder", std::string());
+      sol::optional<sol::table> opts = t["options"];
+      if (opts)
+      {
+        for (std::size_t i = 1; i <= opts->size(); ++i)
+        {
+          sol::object ov = (*opts)[i];
+          if (ov.get_type() != sol::type::table) continue;
+          sol::table ot = ov.as<sol::table>();
+          PanelOption opt;
+          sol::object vv = ot["value"];
+          opt.value = vv.get_type() == sol::type::number
+            ? QString::number(vv.as<double>(), 'g', 10).toStdString()
+            : ot.get_or("value", std::string());
+          opt.label = ot.get_or("label", opt.value);
+          f.options.push_back(std::move(opt));
+        }
+      }
+      return f;
+    }
+
+    PanelSection parsePanelSection(sol::table const& t)
+    {
+      PanelSection s;
+      s.type = t.get_or("type", std::string("text"));
+      s.id = t.get_or("id", std::string());
+      s.text = t.get_or("text", std::string());
+      s.tone = t.get_or("tone", std::string());
+      s.muted = t.get_or("muted", false);
+      s.submit_id = t.get_or("submit_id", std::string());
+      s.submit_label = t.get_or("submit_label", std::string());
+      s.action_id = t.get_or("action_id", std::string());
+      s.double_click_id = t.get_or("double_click_id", std::string());
+      s.selected = t.get_or("selected", std::string());
+      s.empty_text = t.get_or("empty", std::string());
+      s.height = t.get_or("height", 220);
+
+      if (sol::optional<sol::table> items = t["items"])
+      {
+        if (s.type == "list")
+        {
+          for (std::size_t i = 1; i <= items->size(); ++i)
+          {
+            sol::object iv = (*items)[i];
+            if (iv.get_type() != sol::type::table) continue;
+            sol::table it = iv.as<sol::table>();
+            PanelItem pi;
+            pi.key = it.get_or("key", std::to_string(i));
+            pi.text = it.get_or("text", std::string());
+            pi.badge = it.get_or("badge", std::string());
+            pi.tone = it.get_or("tone", std::string());
+            s.list_items.push_back(std::move(pi));
+          }
+        }
+        else
+        {
+          for (std::size_t i = 1; i <= items->size(); ++i)
+          {
+            sol::object iv = (*items)[i];
+            if (iv.get_type() != sol::type::table) continue;
+            s.items.push_back(parsePanelButton(iv.as<sol::table>()));
+          }
+        }
+      }
+      if (sol::optional<sol::table> fields = t["fields"])
+      {
+        for (std::size_t i = 1; i <= fields->size(); ++i)
+        {
+          sol::object fv = (*fields)[i];
+          if (fv.get_type() != sol::type::table) continue;
+          s.fields.push_back(parsePanelField(fv.as<sol::table>()));
+        }
+      }
+      return s;
+    }
+
+    PanelState parsePanelState(sol::table const& t)
+    {
+      PanelState st;
+      st.title = t.get_or("title", std::string("Everwood World Editor"));
+      if (sol::optional<sol::table> status = t["status"])
+      {
+        st.status_text = status->get_or("text", std::string());
+        st.status_tone = status->get_or("tone", std::string("muted"));
+      }
+      if (sol::optional<sol::table> banner = t["banner"])
+      {
+        st.banner_text = banner->get_or("text", std::string());
+        st.banner_tone = banner->get_or("tone", std::string("warn"));
+      }
+      st.switch_tab = t.get_or("switch_tab", std::string());
+      if (sol::optional<sol::table> tb = t["toolbar"])
+      {
+        for (std::size_t i = 1; i <= tb->size(); ++i)
+        {
+          sol::object bv = (*tb)[i];
+          if (bv.get_type() == sol::type::table)
+            st.toolbar.push_back(parsePanelButton(bv.as<sol::table>()));
+        }
+      }
+      if (sol::optional<sol::table> tabs = t["tabs"])
+      {
+        for (std::size_t i = 1; i <= tabs->size(); ++i)
+        {
+          sol::object tv = (*tabs)[i];
+          if (tv.get_type() != sol::type::table) continue;
+          sol::table tt = tv.as<sol::table>();
+          PanelTab tab;
+          tab.id = tt.get_or("id", std::to_string(i));
+          tab.label = tt.get_or("label", tab.id);
+          if (sol::optional<sol::table> secs = tt["sections"])
+          {
+            for (std::size_t j = 1; j <= secs->size(); ++j)
+            {
+              sol::object sv = (*secs)[j];
+              if (sv.get_type() == sol::type::table)
+                tab.sections.push_back(parsePanelSection(sv.as<sol::table>()));
+            }
+          }
+          st.tabs.push_back(std::move(tab));
+        }
+      }
+      return st;
+    }
+
+    ModWorldPanel* ensurePanel(Mod& mod)
+    {
+      if (!mod.panel)
+      {
+        Mod* m = &mod;
+        int const gen = mod.generation;
+        QString const obj_name = QString::fromStdString("noggit_mod_panel_" + mod.manifest.id);
+        mod.panel = new ModWorldPanel(obj_name, [m, gen](PanelActionEvent const& ev)
+        {
+          if (m->generation != gen || m->state != ModState::Loaded || !m->panel_cb.valid() || !m->lua)
+            return;
+          ModManager::instance().runGuardedCallback(*m, "panel_on_action", [m, ev]
+          {
+            sol::state_view lv(*m->lua);
+            sol::table vals = lv.create_table();
+            for (auto const& [k, v] : ev.values)
+              vals[k] = v;
+            sol::table bools = lv.create_table();
+            for (auto const& [k, v] : ev.bools)
+              bools[k] = v;
+            sol::table arg = lv.create_table_with(
+              "action", ev.action,
+              "item", ev.item,
+              "values", vals,
+              "bools", bools
+            );
+            auto r = m->panel_cb(arg);
+            if (!r.valid())
+            {
+              sol::error err = r;
+              throw std::runtime_error(err.what());
+            }
+          });
+        });
+      }
+      if (MapView* view = ModManager::instance().mapView())
+        mod.panel->attachTo(view);
+      return mod.panel.data();
+    }
   }
 
   void stopAsync(Mod& mod)
@@ -593,6 +817,17 @@ namespace Noggit::Mods
     }
     mod.http_jobs.clear();  // releases the Lua callbacks while the state is still alive
     mod.timers.clear();
+    ModManager::instance().forgetOverlayMod(&mod);
+    mod.overlay.reset();
+    mod.overlay_cb = sol::protected_function();
+    mod.panel_cb = sol::protected_function();
+    if (mod.panel)
+    {
+      mod.panel->detach();
+      mod.panel->deleteLater();
+      mod.panel.clear();
+    }
+    invalidateMapView();
   }
 
   void registerModApi(Mod& mod, sol::state& lua)
@@ -892,6 +1127,52 @@ namespace Noggit::Mods
     });
     api.set_function("camera_pos", [](sol::this_state s) { return fromVec3(s, needMap("camera_pos")->_camera.position); });
     api.set_function("cursor_pos", [](sol::this_state s) { needMap("cursor_pos"); return fromVec3(s, ModManager::instance().cursorPos()); });
+    api.set_function("loaded_tiles", [](sol::this_state s)
+    {
+      MapView* view = needMap("loaded_tiles");
+      sol::state_view lv(s);
+      sol::table out = lv.create_table();
+      int i = 1;
+      for (MapTile* tile : view->_world->mapIndex.loaded_tiles())
+      {
+        if (!tile) continue;
+        out[i++] = lv.create_table_with("tx", static_cast<int>(tile->index.x), "tz", static_cast<int>(tile->index.z));
+      }
+      return out;
+    });
+    api.set_function("ground_height", [](sol::object pos) -> sol::optional<float>
+    {
+      MapView* view = needMap("ground_height");
+      glm::vec3 const p = toVec3(pos, "ground_height", "pos");
+      // The floor under pos: a ray straight down from 3 yards above it, hitting terrain, WMOs and models, so a spawn
+      // on a city WMO floor, bridge or wall stays there instead of dropping to the terrain below it.
+      float const lift = 3.f;
+      math::ray const down(glm::vec3(p.x, p.y + lift, p.z), glm::vec3(0.f, -1.f, 0.f));
+      selection_result hits = view->_world->intersect(glm::mat4x4(1.f), down, false, true, true, true, true, false, true,
+                                                      false, false, true, 80.f, true);
+      float best = -1.f;
+      for (auto const& h : hits)
+        if (h.first >= 0.f && (best < 0.f || h.first < best))
+          best = h.first;
+      if (best >= 0.f)
+        return p.y + lift - best;
+      glm::vec3 v(0.f);
+      if (view->_world->GetVertex(p.x, p.z, &v))
+        return v.y;
+      return sol::nullopt;
+    });
+    api.set_function("camera_look_at", [](sol::object pos, sol::optional<float> distance)
+    {
+      MapView* view = needMap("camera_look_at");
+      glm::vec3 const target = toVec3(pos, "camera_look_at", "pos");
+      float const dist = std::clamp(distance.value_or(18.f), 4.f, 200.f);
+      float const height = dist * 0.65f;
+      view->_camera.position = glm::vec3(target.x, target.y + height, target.z - dist);
+      view->_camera.yaw(math::degrees(0.f));
+      view->_camera.pitch(math::degrees(std::atan2(height, dist) * 180.f / glm::pi<float>()));
+      view->setCameraDirty();
+      view->invalidate();
+    });
 
     auto readPlacement = [](sol::optional<sol::table> const& opts, float& scale, glm::vec3& rot, std::string const& fn)
     {
@@ -1078,6 +1359,136 @@ namespace Noggit::Mods
       }
       m->addLog("wrote " + target.string() + " (" + std::to_string(data.size()) + " bytes)");
       return target.string();
+    });
+
+    // --------------------------------------------------------- gated: world_overlay (API 4)
+    api.set_function("overlay_set_markers", [m](sol::table items)
+    {
+      needPermission(*m, m->manifest.permissions.world_overlay, "overlay_set_markers", "world_overlay");
+      auto& ov = ensureOverlay(*m);
+      std::vector<OverlayMarker> next;
+      next.reserve(items.size());
+      for (std::size_t i = 1; i <= items.size(); ++i)
+      {
+        sol::object v = items[i];
+        if (v.get_type() != sol::type::table) continue;
+        sol::table t = v.as<sol::table>();
+        OverlayMarker mk;
+        mk.id = t.get_or("id", std::string());
+        if (mk.id.empty()) continue;
+        mk.layer = t.get_or("layer", std::string("default"));
+        mk.shape = t.get_or("shape", std::string("sphere"));
+        mk.pos = toVec3(t["pos"], "overlay_set_markers", "marker.pos");
+        mk.o = t.get_or("o", 0.f);
+        mk.radius = t.get_or("radius", 0.55f);
+        sol::object he = t["half_extents"];
+        if (he.valid() && he.get_type() == sol::type::table)
+          mk.half_extents = toVec3(he, "overlay_set_markers", "marker.half_extents");
+        mk.color = toColor4(t["color"], glm::vec4(0.2f, 0.8f, 1.f, 0.9f));
+        mk.selected = t.get_or("selected", false);
+        mk.gizmo = t.get_or("gizmo", false);
+        mk.arrow = t.get_or("arrow", true);
+        next.push_back(std::move(mk));
+      }
+      ov.markers = std::move(next);
+      invalidateMapView();
+    });
+
+    api.set_function("overlay_set_paths", [m](sol::table items)
+    {
+      needPermission(*m, m->manifest.permissions.world_overlay, "overlay_set_paths", "world_overlay");
+      auto& ov = ensureOverlay(*m);
+      std::vector<OverlayPath> next;
+      next.reserve(items.size());
+      for (std::size_t i = 1; i <= items.size(); ++i)
+      {
+        sol::object v = items[i];
+        if (v.get_type() != sol::type::table) continue;
+        sol::table t = v.as<sol::table>();
+        OverlayPath path;
+        path.id = t.get_or("id", std::to_string(i));
+        path.layer = t.get_or("layer", std::string("path"));
+        path.color = toColor4(t["color"], glm::vec4(1.f, 0.85f, 0.2f, 0.95f));
+        path.closed = t.get_or("closed", false);
+        if (sol::optional<sol::table> pts = t["points"])
+        {
+          path.points.reserve(pts->size());
+          for (std::size_t j = 1; j <= pts->size(); ++j)
+          {
+            sol::object pv = (*pts)[j];
+            if (pv.get_type() == sol::type::table)
+              path.points.push_back(toVec3(pv, "overlay_set_paths", "point"));
+          }
+        }
+        if (path.points.size() >= 2)
+          next.push_back(std::move(path));
+      }
+      ov.paths = std::move(next);
+      invalidateMapView();
+    });
+
+    api.set_function("overlay_set_gizmo_mode", [m](std::string const& mode)
+    {
+      needPermission(*m, m->manifest.permissions.world_overlay, "overlay_set_gizmo_mode", "world_overlay");
+      if (mode != "translate" && mode != "rotate")
+        fail("overlay_set_gizmo_mode", "mode must be 'translate' or 'rotate'");
+      ensureOverlay(*m).gizmo_mode = mode;
+      invalidateMapView();
+    });
+
+    api.set_function("overlay_set_pick_mode", [m](bool enabled)
+    {
+      needPermission(*m, m->manifest.permissions.world_overlay, "overlay_set_pick_mode", "world_overlay");
+      ensureOverlay(*m).pick_terrain = enabled;
+      invalidateMapView();
+    });
+
+    api.set_function("overlay_clear", [m]()
+    {
+      needPermission(*m, m->manifest.permissions.world_overlay, "overlay_clear", "world_overlay");
+      if (m->overlay)
+      {
+        m->overlay->markers.clear();
+        m->overlay->paths.clear();
+        m->overlay->pick_terrain = false;
+      }
+      invalidateMapView();
+    });
+
+    api.set_function("overlay_on_event", [m](sol::protected_function fn)
+    {
+      needPermission(*m, m->manifest.permissions.world_overlay, "overlay_on_event", "world_overlay");
+      if (!fn.valid())
+        fail("overlay_on_event", "a function is required");
+      ensureOverlay(*m);
+      m->overlay_cb = fn;
+    });
+
+    api.set_function("panel_set_visible", [m](bool visible)
+    {
+      needPermission(*m, m->manifest.permissions.world_overlay, "panel_set_visible", "world_overlay");
+      ensurePanel(*m)->setPanelVisible(visible);
+    });
+
+    api.set_function("panel_is_visible", [m]() -> bool
+    {
+      needPermission(*m, m->manifest.permissions.world_overlay, "panel_is_visible", "world_overlay");
+      return m->panel && m->panel->isPanelVisible();
+    });
+
+    api.set_function("panel_set_state", [m](sol::table spec)
+    {
+      needPermission(*m, m->manifest.permissions.world_overlay, "panel_set_state", "world_overlay");
+      ensurePanel(*m)->setState(parsePanelState(spec));
+    });
+
+    api.set_function("panel_on_action", [m](sol::protected_function fn)
+    {
+      needPermission(*m, m->manifest.permissions.world_overlay, "panel_on_action", "world_overlay");
+      if (!fn.valid())
+        fail("panel_on_action", "a function is required");
+      ensurePanel(*m);
+      m->panel_cb = fn;
     });
   }
 }

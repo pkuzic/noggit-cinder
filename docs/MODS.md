@@ -54,7 +54,7 @@ mods\
 | `id` | no (folder name) | `A-Z a-z 0-9 _ . -`, 1-64 chars, unique. Approvals are stored per id. |
 | `name`, `author`, `description` | no | Shown in the Mods menu and the prompt. |
 | `version` | **yes** | Any string. A new version asks for approval again. |
-| `noggit_api` | no (1) | The mod API the mod was written for (this Noggit: **2**). A higher number than this Noggit supports refuses to load. API 2 only ADDS calls to API 1 (marked *API 2* below). |
+| `noggit_api` | no (1) | The mod API the mod was written for (this Noggit: **4**). A higher number than this Noggit supports refuses to load. API 4 only ADDS calls cleanly. |
 | `entry` | no (`main.lua`) | One file or an array of files, relative to the mod folder, run in order. |
 | `permissions` | no | See below. An unknown permission key refuses to load (no silent typos). |
 
@@ -67,6 +67,7 @@ mods\
 | `net: [hosts]` | `mod.http_get`, `mod.http_post` | **https only**; the URL host must be listed exactly, or match a `*.domain` entry (sub-domains only). `http://` is allowed only for a declared `localhost` / `127.0.0.1`. No `user:pass@` URLs. Redirects are **not** followed (you get the 3xx status). 64 MB response cap. |
 | `exec: [paths]` | `mod.run_helper` | Only the listed files, which must lie inside the mod folder. Started directly (no shell), working directory = the mod folder. |
 | `project_write_binary: true` | `mod.write_project_file` | Any bytes, only inside the open project folder; `..`, `:` and absolute paths are refused, the resolved path is checked again. |
+| `world_overlay: true` | `mod.overlay_*`, `mod.panel_*` | *API 4.* Draw 3D viewport markers/paths + ImGuizmo handles, receive marker/terrain click events, and show a dockable Qt panel. |
 
 Calling a gated function without its permission raises a Lua error such as
 `mod.http_get: not allowed - declare "net" in the "permissions" of hello_mod/mod.json (the user must approve it)`.
@@ -103,6 +104,9 @@ world coordinates (y = up); rotations are degrees, as in the object editor.
 | `mod.map_info()` | `{id=, directory=}` | *API 2.* `directory` = the map folder (`World\Maps\<directory>\`). |
 | `mod.area_id(pos)` | int | |
 | `mod.camera_pos()` / `mod.cursor_pos()` | `{x,y,z}` | The cursor is the last point under the mouse in the 3D view. |
+| `mod.loaded_tiles()` | `{{tx=, tz=}, ...}` | *API 4.* List of ADT tiles currently loaded in the open map view. |
+| `mod.ground_height(pos)` | float or nil | *API 4.* Height of the floor under `pos`: the first terrain / WMO / model surface straight down from 3 yards above `pos` (so a spawn on a WMO floor or bridge stays on it); the terrain height when nothing is hit; `nil` when unloaded. |
+| `mod.camera_look_at(pos [, distance])` | - | *API 4.* Moves the viewport camera to look at `pos` (`distance` default 18). |
 | `mod.add_wmo(path, pos [, {scale=, rot=, uid=}])` | uid | One undo step (Ctrl+Z). *API 2:* `uid` = a FIXED uid inside the reserved block; refused when it is used on the map. Noggit never hands out a uid of that block itself, and the max-uid search and *fix all uids* leave uids in it alone, so the uid stays what the mod chose. |
 | `mod.add_m2(path, pos [, {scale=, rot=}])` | uid | One undo step; random scale/rotation settings are ignored. |
 | `mod.delete_object(uid)` | bool | false if no such object. One undo step. |
@@ -136,6 +140,14 @@ An *object* is `{uid=, kind="wmo"|"m2", path=, pos={...}, rot={...}, scale=}`.
 | `mod.http_post_async(url, body, opts, callback)` | `net` | *API 2.* same, POST. |
 | `mod.run_helper(path [, args [, opts]])` | `exec` | `{exit_code=, stdout=, stderr=, timed_out=}` (`exit_code` -1 = crashed/killed) |
 | `mod.write_project_file(rel_path, bytes)` | `project_write_binary` | absolute path written (folders are created) |
+| `mod.overlay_set_markers(markers)` | `world_overlay` | *API 4.* Replaces 3D viewport markers (`{id, layer, shape, pos, o, radius, half_extents, color, selected, gizmo, arrow}`). |
+| `mod.overlay_set_paths(paths)` | `world_overlay` | *API 4.* Replaces 3D polylines (`{id, layer, points, color, closed}`). |
+| `mod.overlay_set_gizmo_mode("translate"\|"rotate")` | `world_overlay` | *API 4.* Switches active ImGuizmo mode on `gizmo=true` marker. |
+| `mod.overlay_set_pick_mode(bool)` | `world_overlay` | *API 4.* Captures viewport left-clicks as `terrain_click` events instead of tool edits. |
+| `mod.overlay_clear()` | `world_overlay` | *API 4.* Clears all markers, paths, and click capture. |
+| `mod.overlay_on_event(fn)` | `world_overlay` | *API 4.* Receives `{type="select"\|"transform"\|"terrain_click", ...}`. `select` = a left click on a marker (`id`, `layer`, `shift`/`ctrl`/`alt`); `transform` = ONE event when a gizmo drag ENDS (`id`, `layer`, `pos`, `o`; rotate keeps `pos`, yaw only); `terrain_click` = a left click while pick mode is on (`pos`). Events are queued and run after the frame (never inside rendering), inside the mod's error barrier. A click the overlay takes never reaches the active editing tool. |
+| `mod.panel_set_visible(bool)` / `mod.panel_is_visible()` | `world_overlay` | *API 4.* Show/hide/query the mod's dockable `QDockWidget`. |
+| `mod.panel_set_state(spec)` / `mod.panel_on_action(fn)` | `world_overlay` | *API 4.* Declarative dock panel UI + action/form callback. |
 
 `opts` for HTTP: `timeout` (ms, default 30000, 1000-300000), `headers` (table). A network failure is
 not a Lua error: `status` is 0 and `error` says why. For `run_helper`: `timeout` (ms, default

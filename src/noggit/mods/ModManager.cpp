@@ -1,6 +1,8 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 #include <noggit/mods/ModManager.hpp>
 #include <noggit/Log.h>
+#include <noggit/MapView.h>
+#include <noggit/World.h>
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
@@ -94,6 +96,7 @@ namespace Noggit::Mods
        << ";exec=" << join(sorted(exec), ",")
        << ";pwb=" << project_write_binary
        << ";menu=" << menu
+       << ";wov=" << world_overlay
        << ";hooks=" << join(sorted(hooks), ",");
     return ss.str();
   }
@@ -104,6 +107,8 @@ namespace Noggit::Mods
     ss << "- Place / remove models and read the map, camera and selection (every mod)\n";
     if (menu)
       ss << "- Add entries to the Mods menu\n";
+    if (world_overlay)
+      ss << "- Draw 3D markers/paths on the map, capture viewport clicks/gizmo edits, and show a dockable panel\n";
     if (!net.empty())
       ss << "- Connect to the internet (HTTPS) ONLY to: " << join(net, ", ") << "\n";
     if (!exec.empty())
@@ -168,12 +173,22 @@ namespace Noggit::Mods
   {
     _view = view;
     _cursor = std::move(cursor);
+    for (auto const& owned : _mods)
+    {
+      if (owned->state == ModState::Loaded && owned->panel)
+        owned->panel->attachTo(view);
+    }
   }
 
   void ModManager::detachMapView(MapView* view)
   {
     if (_view == view)
     {
+      for (auto const& owned : _mods)
+      {
+        if (owned->panel)
+          owned->panel->detach();
+      }
       _view = nullptr;
       _cursor = nullptr;
     }
@@ -273,12 +288,12 @@ namespace Noggit::Mods
     }
 
     QJsonObject p = o.value("permissions").toObject();
-    static const std::set<std::string> known = { "net", "exec", "project_write_binary", "menu", "hooks" };
+    static const std::set<std::string> known = { "net", "exec", "project_write_binary", "menu", "world_overlay", "hooks" };
     for (auto const& key : p.keys())
     {
       if (!known.count(key.toStdString()))
       {
-        mod.error = "unknown permission '" + key.toStdString() + "' (known: net, exec, project_write_binary, menu, hooks)";
+        mod.error = "unknown permission '" + key.toStdString() + "' (known: net, exec, project_write_binary, menu, world_overlay, hooks)";
         return false;
       }
     }
@@ -289,6 +304,7 @@ namespace Noggit::Mods
       return false;
     perms.project_write_binary = p.value("project_write_binary").toBool(false);
     perms.menu = p.value("menu").toBool(false);
+    perms.world_overlay = p.value("world_overlay").toBool(false);
 
     for (auto& h : perms.net)
     {
@@ -502,6 +518,187 @@ namespace Noggit::Mods
       return;
     }
     runGuarded(mod, what, fn, true);
+  }
+
+  void ModManager::runGuardedCallback(Mod& mod, std::string const& what, std::function<void()> fn)
+  {
+    runGuarded(mod, what, fn, true);
+  }
+
+  void ModManager::drawWorldOverlays(glm::mat4 const& model_view, glm::mat4 const& projection, Noggit::NoggitRenderContext context)
+  {
+    std::vector<Mod*> active;
+    for (auto const& owned : _mods)
+    {
+      if (owned->state == ModState::Loaded && owned->overlay)
+        active.push_back(owned.get());
+    }
+    if (!active.empty())
+      _overlay_renderer.draw(active, model_view, projection, context);
+  }
+
+  bool ModManager::hasOverlayGizmo() const
+  {
+    std::vector<Mod*> active;
+    for (auto const& owned : _mods)
+    {
+      if (owned->state == ModState::Loaded && owned->overlay)
+        active.push_back(owned.get());
+    }
+    return !active.empty() && _overlay_renderer.hasGizmo(active);
+  }
+
+  bool ModManager::hasOverlayPickable() const
+  {
+    std::vector<Mod*> active;
+    for (auto const& owned : _mods)
+    {
+      if (owned->state == ModState::Loaded && owned->overlay)
+        active.push_back(owned.get());
+    }
+    return !active.empty() && _overlay_renderer.hasPickable(active);
+  }
+
+  std::vector<Mod*> ModManager::overlayMods() const
+  {
+    std::vector<Mod*> active;
+    for (auto const& owned : _mods)
+    {
+      if (owned->state == ModState::Loaded && owned->overlay && owned->lua)
+        active.push_back(owned.get());
+    }
+    return active;
+  }
+
+  void ModManager::postOverlayEvent(Mod* mod, std::function<void(sol::state_view&, sol::table&)> fill)
+  {
+    // Delivered from the Qt event loop, never from inside paintGL or a mouse handler: the mod may open a dialog,
+    // rebuild its panel or replace its markers while we are still iterating them.
+    int const gen = mod->generation;
+    QTimer::singleShot(0, [this, mod, gen, fill = std::move(fill)]() mutable
+    {
+      bool alive = false;
+      for (auto const& owned : _mods)
+        alive = alive || owned.get() == mod;
+      if (!alive || mod->generation != gen || mod->state != ModState::Loaded || !mod->lua || !mod->overlay_cb.valid())
+        return;
+      runDeferred(*mod, "overlay_on_event", [mod, fill]
+      {
+        if (!mod->lua || !mod->overlay_cb.valid())
+          return;
+        sol::state_view lv(*mod->lua);
+        sol::table ev = lv.create_table();
+        fill(lv, ev);
+        auto r = mod->overlay_cb(ev);
+        if (!r.valid()) { sol::error err = r; throw std::runtime_error(err.what()); }
+      });
+    });
+  }
+
+  bool ModManager::overlayMousePress(MapView* view, math::ray const& ray)
+  {
+    _overlay_press = false;
+    if (!view || !view->_world)
+      return false;
+    auto const active = overlayMods();
+    for (Mod* mod : active)
+    {
+      if (mod->overlay->pick_terrain && mod->overlay_cb.valid())
+        return _overlay_press = true;
+    }
+    Mod* hit_mod = nullptr;
+    OverlayMarker hit_marker;
+    if (_overlay_renderer.pickMarker(ray, active, hit_mod, hit_marker) && hit_mod && hit_mod->overlay_cb.valid())
+      return _overlay_press = true;
+    return false;
+  }
+
+  bool ModManager::overlayMouseRelease(MapView* view, math::ray const& ray, bool shift, bool ctrl, bool alt)
+  {
+    // Only a release whose press WE took: the active tool keeps getting its own press/release pairs.
+    if (!_overlay_press)
+      return false;
+    _overlay_press = false;
+    if (!view || !view->_world)
+      return true;
+
+    auto const active = overlayMods();
+
+    // A placement / add-waypoint mode armed by the mod: the click goes to the mod as a ground point.
+    for (Mod* mod : active)
+    {
+      if (mod->overlay->pick_terrain && mod->overlay_cb.valid())
+      {
+        selection_result hits = view->intersect_result(false);
+        glm::vec3 hit_pos = view->getWorld()->get_ground_height(_cursor ? _cursor() : glm::vec3(0.f));
+        if (!hits.empty())
+        {
+          auto const& entry = hits.front().second;
+          if (entry.index() == eEntry_MapChunk)
+            hit_pos = std::get<selected_chunk_type>(entry).position;
+          else if (entry.index() == eEntry_Object)
+            hit_pos = ray.position(hits.front().first);
+        }
+        postOverlayEvent(mod, [hit_pos, shift, ctrl, alt](sol::state_view& lv, sol::table& ev)
+        {
+          ev["type"] = "terrain_click";
+          ev["shift"] = shift;
+          ev["ctrl"] = ctrl;
+          ev["alt"] = alt;
+          ev["pos"] = lv.create_table_with("x", hit_pos.x, "y", hit_pos.y, "z", hit_pos.z);
+        });
+        return true;
+      }
+    }
+
+    Mod* hit_mod = nullptr;
+    OverlayMarker hit_marker;
+    if (_overlay_renderer.pickMarker(ray, active, hit_mod, hit_marker) && hit_mod && hit_mod->overlay_cb.valid())
+    {
+      std::string const id = hit_marker.id;
+      std::string const layer = hit_marker.layer;
+      postOverlayEvent(hit_mod, [id, layer](sol::state_view&, sol::table& ev)
+      {
+        ev["type"] = "select";
+        ev["id"] = id;
+        ev["layer"] = layer;
+      });
+    }
+    return true;
+  }
+
+  void ModManager::renderWorldOverlayImGui(MapView* view, glm::mat4 const& model_view, glm::mat4 const& projection, bool begin_frame_needed)
+  {
+    auto const active = overlayMods();
+    if (active.empty())
+      return;
+
+    _overlay_renderer.renderImGuizmo(view, active, model_view, projection, begin_frame_needed
+      , [this](Mod* mod, OverlayMarker const& marker, glm::vec3 const& new_pos, float new_o)
+      {
+        if (!mod)
+          return;
+        std::string const id = marker.id;
+        std::string const layer = marker.layer;
+        postOverlayEvent(mod, [id, layer, new_pos, new_o](sol::state_view& lv, sol::table& ev)
+        {
+          ev["type"] = "transform";
+          ev["id"] = id;
+          ev["layer"] = layer;
+          ev["o"] = new_o;
+          ev["pos"] = lv.create_table_with("x", new_pos.x, "y", new_pos.y, "z", new_pos.z);
+        });
+      });
+  }
+
+  void ModManager::forgetOverlayMod(Mod* mod)
+  {
+    _overlay_renderer.forgetMod(mod);
+  }
+
+  void ModManager::unloadOverlayGL()
+  {
+    _overlay_renderer.unloadGL();
   }
 
   void ModManager::fireHook(std::string const& name)

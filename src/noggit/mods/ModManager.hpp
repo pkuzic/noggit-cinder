@@ -5,8 +5,11 @@
 #pragma once
 
 #include <noggit/mods/ReservedUid.hpp>
+#include <noggit/mods/ModOverlay.hpp>
+#include <noggit/mods/ModWorldPanel.hpp>
 #include <sol/sol.hpp>
 #include <glm/vec3.hpp>
+#include <QtCore/QPointer>
 
 #include <cstdint>
 #include <deque>
@@ -25,8 +28,9 @@ class QWidget;
 
 namespace Noggit::Mods
 {
-  // 1 = P7a; 2 = per-mod settings, async HTTP + timers, hashes, time, map_info, choose, fixed uids (additive).
-  constexpr int API_VERSION = 2;
+  // 1 = P7a; 2 = settings, async HTTP + timers, hashes, time, map_info, choose, fixed uids;
+  // 4 = world_overlay (3D markers/paths overlay + ImGuizmo, dockable panel, loaded_tiles, ground_height, camera_look_at).
+  constexpr int API_VERSION = 4;
 
   struct AsyncHttpJob;  // ModApi.cpp
 
@@ -36,6 +40,7 @@ namespace Noggit::Mods
     std::vector<std::string> exec;       // helper exes, paths relative to the mod folder ("bin/tool.exe")
     bool project_write_binary = false;   // mod.write_project_file
     bool menu = false;                   // mod.add_menu_action
+    bool world_overlay = false;          // mod.overlay_* + mod.panel_*
     std::vector<std::string> hooks;      // "save", "export", "map_open"
 
     bool hasHook(std::string const& name) const;
@@ -87,6 +92,10 @@ namespace Noggit::Mods
     int next_handle = 1;
     std::map<int, std::shared_ptr<AsyncHttpJob>> http_jobs;   // mod.http_*_async
     std::map<int, sol::protected_function> timers;            // mod.after
+    std::shared_ptr<ModOverlayState> overlay;                 // API 4: 3D markers & paths
+    sol::protected_function overlay_cb;
+    QPointer<ModWorldPanel> panel;                            // API 4: dockable panel
+    sol::protected_function panel_cb;
 
     std::string displayName() const;
     void addLog(std::string const& line);
@@ -125,6 +134,19 @@ namespace Noggit::Mods
     // Runs a callback inside the mod's error barrier; while the mod is busy (a modal dialog of the same mod is open)
     // it is retried every 100 ms. Used by async HTTP and timers.
     void runDeferred(Mod& mod, std::string const& what, std::function<void()> fn);
+    void runGuardedCallback(Mod& mod, std::string const& what, std::function<void()> fn);
+
+    // API 4: 3D overlay rendering, marker/terrain click picking, ImGuizmo editing, and dock panel lifecycle.
+    void drawWorldOverlays(glm::mat4 const& model_view, glm::mat4 const& projection, Noggit::NoggitRenderContext context);
+    bool hasOverlayGizmo() const;
+    bool hasOverlayPickable() const;
+    // A left press on a mod marker (or while a mod armed a ground pick) belongs to the mod: true = consumed, the
+    // active tool must not see it. The matching release is consumed too and delivered to the mod (queued).
+    bool overlayMousePress(MapView* view, math::ray const& ray);
+    bool overlayMouseRelease(MapView* view, math::ray const& ray, bool shift, bool ctrl, bool alt);
+    void forgetOverlayMod(Mod* mod);
+    void renderWorldOverlayImGui(MapView* view, glm::mat4 const& model_view, glm::mat4 const& projection, bool begin_frame_needed);
+    void unloadOverlayGL();
 
     // Smoke-test hook: the next mod.pick_file answers this path instead of opening the (native) dialog.
     void setNextPickedFile(std::filesystem::path const& p) { _next_pick = p; }
@@ -151,6 +173,10 @@ namespace Noggit::Mods
     QWidget* _window = nullptr;
     QMenu* _menu = nullptr;
     std::filesystem::path _next_pick;
+    ModOverlayRenderer _overlay_renderer;
+    bool _overlay_press = false;
+    std::vector<Mod*> overlayMods() const;
+    void postOverlayEvent(Mod* mod, std::function<void(sol::state_view&, sol::table&)> fill);
   };
 
   // ModApi.cpp: builds the per-mod `mod` table (core API + permission-gated API).

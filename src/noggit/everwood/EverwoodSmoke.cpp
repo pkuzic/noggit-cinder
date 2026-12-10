@@ -58,6 +58,10 @@
 #include <QtWidgets/QMessageBox>
 namespace Noggit::Everwood { std::string profileText(bool reset); bool profileGet(char const* name, long& n, double& ms); }
 #include <QtWidgets/QDialog>
+#include <QtWidgets/QLineEdit>
+#include <QtWidgets/QListWidget>
+#include <QtWidgets/QPushButton>
+#include <QtWidgets/QTabWidget>
 #include <QtWidgets/QDockWidget>
 #include <QtWidgets/QInputDialog>
 
@@ -1675,6 +1679,95 @@ namespace Noggit::Everwood
                || cmd == "wmo_vbox" || cmd == "expect_selected")
       {
         runMapCheck(cmd, a, line);
+      }
+      else if (cmd == "ui_click")
+      {
+        // ui_click <button text>: clicks the visible, enabled push button with that text (e.g. a mod's dock panel).
+        QString const text = line.section(' ', 1).trimmed();
+        QPushButton* hit = nullptr;
+        QStringList seen;
+        for (QWidget* w : QApplication::allWidgets())
+          if (auto* b = qobject_cast<QPushButton*>(w))
+            if (b->isVisible())
+            {
+              QString const shown = QString(b->text()).replace(QStringLiteral("&&"), QStringLiteral("&"));
+              seen << (shown + (b->isEnabled() ? "" : " (disabled)"));
+              if (b->isEnabled() && shown == text)
+                hit = b;
+            }
+        expect(hit != nullptr, "ui_click '" + text.toStdString() + "'"
+          + (hit ? std::string() : " - visible buttons: " + seen.join(" | ").toStdString()));
+        if (hit)
+          hit->click();
+        QApplication::processEvents();
+      }
+      else if (cmd == "dock_shot")
+      {
+        // dock_shot <png> <dock title>: saves the visible dock widget (docked or floating) with that title.
+        QString const path = a.value(1);
+        QString const title = line.section(' ', 2).trimmed();
+        QWidget* hit = nullptr;
+        for (QWidget* w : QApplication::allWidgets())
+          if (auto* d = qobject_cast<QDockWidget*>(w))
+            if (d->isVisible() && d->windowTitle() == title)
+              hit = d;
+        QApplication::processEvents();
+        expect(hit && hit->grab().save(path), "dock_shot '" + title.toStdString() + "' " + path.toStdString());
+      }
+      else if (cmd == "ui_type")
+      {
+        // ui_type <placeholder> <text>: sets the visible line edit whose placeholder starts with <placeholder>.
+        QString const ph = a.value(1);
+        QString const text = line.section(' ', 2);
+        QLineEdit* hit = nullptr;
+        for (QWidget* w : QApplication::allWidgets())
+          if (auto* e = qobject_cast<QLineEdit*>(w))
+            if (e->isVisible() && e->placeholderText().startsWith(ph))
+              hit = e;
+        expect(hit != nullptr, "ui_type '" + ph.toStdString() + "'");
+        if (hit)
+        {
+          hit->setText(text);
+          emit hit->textEdited(text);
+        }
+      }
+      else if (cmd == "ui_list")
+      {
+        // ui_list <substring>: clicks the first visible list row containing <substring>.
+        QString const text = line.section(' ', 1).trimmed();
+        bool done = false;
+        for (QWidget* w : QApplication::allWidgets())
+        {
+          auto* l = qobject_cast<QListWidget*>(w);
+          if (done || !l || !l->isVisible())
+            continue;
+          for (int i = 0; i < l->count() && !done; ++i)
+            if (l->item(i)->text().contains(text))
+            {
+              l->setCurrentRow(i);
+              emit l->itemClicked(l->item(i));
+              done = true;
+            }
+        }
+        expect(done, "ui_list '" + text.toStdString() + "'");
+        QApplication::processEvents();
+      }
+      else if (cmd == "ui_tab")
+      {
+        // ui_tab <tab text>: selects that tab in any visible tab widget.
+        QString const text = line.section(' ', 1).trimmed();
+        bool done = false;
+        for (QWidget* w : QApplication::allWidgets())
+          if (auto* t = qobject_cast<QTabWidget*>(w))
+            if (t->isVisible())
+              for (int i = 0; i < t->count() && !done; ++i)
+                if (QString(t->tabText(i)).replace(QStringLiteral("&&"), QStringLiteral("&")).startsWith(text))
+                {
+                  t->setCurrentIndex(i);
+                  done = true;
+                }
+        expect(done, "ui_tab '" + text.toStdString() + "'");
+        QApplication::processEvents();
       }
       else if (cmd == "panel_shot")
       {
