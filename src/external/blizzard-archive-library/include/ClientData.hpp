@@ -10,6 +10,7 @@
 
 #include <Listfile.hpp>
 #include <functional>
+#include <filesystem>
 
 typedef void* HANDLE;
 
@@ -159,6 +160,12 @@ namespace BlizzardArchive
     // bool addFile(Listfile::FileKey const& file_key, std::vector<char>& buffer, Archive::BaseArchive* dest_archive);
     // bool addFile(Listfile::FileKey const& file_key, Archive::BaseArchive* dest_archive);
 
+
+    // Files of a project folder that belong in an exported patch. Leaves out Noggit's own files and any
+    // folder that is itself a Noggit project (a project moved into another one by hand): those would be
+    // packed under a path the game never reads.
+    [[nodiscard]]
+    static std::vector<std::filesystem::path> collectExportFiles(std::filesystem::path const& root);
 
     // total files count, files success count
     std::array<int, 2> saveLocalFilesToArchive(Archive::MPQArchive* archive, bool compress, bool compact);

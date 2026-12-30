@@ -30,6 +30,7 @@
 #include <noggit/MapView.h>
 #include <noggit/World.h>
 #include <noggit/World.inl>
+#include <noggit/Sky.h>
 #include <noggit/MapChunk.h>
 #include <noggit/project/ApplicationProject.h>
 #include <noggit/project/CurrentProject.hpp>
@@ -66,6 +67,7 @@ namespace Noggit::Everwood { std::string profileText(bool reset); bool profileGe
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <array>
 #include <map>
 #include <set>
@@ -795,6 +797,43 @@ namespace Noggit::Everwood
       {
         expect(static_cast<int>(gAreaDB.getRecordCount()) == a.value(1).toInt(), "AreaTable rows = " + a.value(1).toStdString() + " (got " + std::to_string(gAreaDB.getRecordCount()) + ")");
         expect(static_cast<int>(gAreaDB.getFieldCount()) == a.value(2).toInt(), "AreaTable fields = " + a.value(2).toStdString() + " (got " + std::to_string(gAreaDB.getFieldCount()) + ")");
+      }
+      else if (cmd == "light_dup" || cmd == "light_save")
+      {
+        // light_dup <id>: duplicate a light at the camera, like the editor's button;  light_save <id>: its Save button
+        Skies* skies = _view->getWorld()->renderer()->skies().get();
+        Sky* sky = skies->findSkyById(a.value(1).toInt());
+        expect(sky != nullptr, "light " + a.value(1).toStdString() + " exists");
+        if (sky && cmd == "light_save")
+          sky->save_to_dbc();
+        else if (sky)
+        {
+          int const id = gLightDB.getEmptyRecordID(LightDB::ID);
+          glm::vec3 pos = _view->getCamera()->position;
+          expect(skies->createNewSky(sky, id, pos) != nullptr, "duplicated light as " + std::to_string(id));
+        }
+      }
+      else if (cmd == "expect_dbc_file")
+      {
+        // expect_dbc_file <name.dbc> <rows> <fields>   or   expect_dbc_file <name.dbc> none
+        QFile f(QString::fromStdString(Noggit::Project::CurrentProject::get()->ProjectPath) + "/DBFilesClient/" + a.value(1));
+        bool const there = f.open(QIODevice::ReadOnly);
+        if (a.value(2) == "none")
+          expect(!there, a.value(1).toStdString() + " is not in the project");
+        else
+        {
+          QByteArray const d = f.readAll();
+          std::uint32_t h[5] = {};
+          if (d.size() >= 20)
+            std::memcpy(h, d.constData(), 20);
+          expect(h[1] == a.value(2).toUInt() && h[2] == a.value(3).toUInt() && d.size() == int(20 + h[1] * h[3] + h[4])
+                 , a.value(1).toStdString() + " rows " + std::to_string(h[1]) + " fields " + std::to_string(h[2]) + " size " + std::to_string(d.size()));
+        }
+      }
+      else if (cmd == "expect_export_files")
+      {
+        auto const n = BlizzardArchive::ClientData::collectExportFiles(Noggit::Project::CurrentProject::get()->ProjectPath).size();
+        expect(n == a.value(1).toUInt(), "export packs " + std::to_string(n) + " files");
       }
       else if (cmd == "map_create")
       {

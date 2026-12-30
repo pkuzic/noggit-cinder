@@ -951,17 +951,8 @@ namespace Noggit::Ui::Windows
           auto clientData = Noggit::Application::NoggitApplication::instance()->clientData();
 
           namespace fs = std::filesystem;
-          // progress bar, count maximum files
-          // ignore directories, only count files
-          auto regular_file = [](const fs::path& path) {
-              std::string const extension = path.extension().string();
-              // filter noggit files
-              if (extension == ".noggitproj" || extension == ".json" || extension == ".ini")
-                  return false;
-              return fs::is_regular_file(path);
-              };
-
-          int totalItems = std::count_if(fs::recursive_directory_iterator(clientData->projectPath()), {}, regular_file);
+          // progress bar, count maximum files (the same list the export packs)
+          int totalItems = static_cast<int>(BlizzardArchive::ClientData::collectExportFiles(clientData->projectPath()).size());
 
           if (!totalItems)
           {

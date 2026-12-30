@@ -6,6 +6,8 @@
 #include <noggit/project/CurrentProject.hpp>
 #include <blizzard-archive-library/include/ClientData.hpp>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <Exception.hpp>
 
@@ -29,6 +31,41 @@ ZoneIntroMusicTableDB gZoneIntroMusicTableDB;
 SoundEntriesDB gSoundEntriesDB;
 WMOAreaTableDB gWMOAreaTableDB;
 
+// Older builds never opened LightParams.dbc on 1.12, but saving a light still wrote the unopened table
+// into the project: a bare 20-byte header (0 rows, 0 fields). That file hides the client's real one,
+// here and in every exported patch, and the 1.12 client crashes on the first light it looks up
+// (ERROR #132 at 0x006D6AD0). Such a header holds no data, so it is removed from the project on open.
+static void removeUnopenedTablesFromProject()
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::path const dir = fs::path(Noggit::Project::CurrentProject::get()->ProjectPath) / "DBFilesClient";
+  std::vector<fs::path> broken;
+
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+  {
+    std::error_code size_ec;
+    if (it->path().extension() != ".dbc" || fs::file_size(it->path(), size_ec) != 20 || size_ec)
+      continue;
+
+    char magic[4] = {};
+    std::uint32_t header[4] = {1, 1, 1, 1};
+    std::ifstream f(it->path(), std::ios::binary);
+    f.read(magic, 4);
+    f.read(reinterpret_cast<char*>(header), sizeof(header));
+    if (f && std::memcmp(magic, "WDBC", 4) == 0 && header[0] == 0 && header[1] == 0 && header[2] == 0)
+      broken.push_back(it->path());
+  }
+
+  for (fs::path const& path : broken)
+  {
+    fs::remove(path, ec);
+    LogError << "Removed " << path.filename().string() << " from the project: it was an empty table written by an"
+             << " older version and would crash the game. The client's own table is used again. Export the patch"
+             << " again, and delete older exported patches from the client's Data folder." << std::endl;
+  }
+}
+
 void OpenDBs(std::shared_ptr<BlizzardArchive::ClientData> clientData)
 {
   Log << "Opening client DBCs..." << std::endl;
@@ -41,9 +78,13 @@ void OpenDBs(std::shared_ptr<BlizzardArchive::ClientData> clientData)
   DBCFile::LocaleCount = is_vanilla ? 8 : 16;
   AreaDB::setLayout(is_vanilla); // AreaTable columns after the Name block depend on the locale count
 
+  removeUnopenedTablesFromProject();
+
   // Open each DBC independently so one missing/corrupt file can't skip the rest, and skip
-  // the tables that simply do not exist pre-TBC (LiquidType/LightParams/LightSkybox/
-  // WMOAreaTable). Their accessors already degrade gracefully on an empty table.
+  // the tables whose 1.12 layout this code does not know (LiquidType/WMOAreaTable). Their
+  // accessors already degrade gracefully on an empty table.
+  // LightParams.dbc (9 fields, the same columns as LightParamsDB up to ocean_deep_alpha) and
+  // LightSkybox.dbc (2 fields, no flags) DO exist in 1.12 and must be opened: saving a light writes them.
   auto open_db = [&clientData](DBCFile& db, const char* name, bool present_in_version = true)
   {
     if (!present_in_version)
@@ -76,8 +117,8 @@ void OpenDBs(std::shared_ptr<BlizzardArchive::ClientData> clientData)
   open_db(gMapDB, "Map.dbc");
   open_db(gLoadingScreensDB, "LoadingScreens.dbc");
   open_db(gLightDB, "Light.dbc");
-  open_db(gLightParamsDB, "LightParams.dbc", !is_vanilla); // TBC+
-  open_db(gLightSkyboxDB, "LightSkybox.dbc", !is_vanilla); // TBC+
+  open_db(gLightParamsDB, "LightParams.dbc");
+  open_db(gLightSkyboxDB, "LightSkybox.dbc");
   open_db(gLightIntBandDB, "LightIntBand.dbc");
   open_db(gLightFloatBandDB, "LightFloatBand.dbc");
   open_db(gGroundEffectDoodadDB, "GroundEffectDoodad.dbc");

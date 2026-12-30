@@ -109,8 +109,8 @@ is a static lib compiled into `noggit.exe`, so its two edited files rebuild with
 - `DBCFile.{h,cpp}` — `static int LocaleCount` (8 for vanilla, 16 for TBC+) drives
   `getLocalizedString`/`writeLocalizedString`; fixes the 17-vs-9-wide localized-string block.
 - `DBC.cpp` — `OpenDBs` sets `LocaleCount`, opens each DBC independently (one bad file no longer
-  skips the rest) and **skips the four tables absent pre-TBC**: `LiquidType`, `LightParams`,
-  `LightSkybox`, `WMOAreaTable` (accessors already degrade on an empty table). `getMapName` reads
+  skips the rest) and **skips two tables whose 1.12 layout it does not know**: `LiquidType`,
+  `WMOAreaTable` (accessors already degrade on an empty table). `getMapName` reads
   the vanilla name field **3** (verified: `Map.dbc` = id/Directory/InstanceType/Name…) with an
   InternalName fallback. `AreaTable` name field 11 was already correct (verified).
 
@@ -255,7 +255,9 @@ what the client does with it are fixed in **`EVERWOOD-WATER-FLOW.md`** (the cont
   chunk's `n_flowvs` and slots.
 
 ## Known limitations / follow-ups
-- **Lighting/sky is partial**: `LightParams`/`LightSkybox` don't exist in 1.12 and `Sky.cpp`'s
+- **Lighting/sky is partial**: `LightParams` (9 fields) and `LightSkybox` (2 fields, no flags) DO exist in
+  1.12 and are opened since 2026-12-30 (before that, saving a light wrote an EMPTY `LightParams.dbc` into the
+  project and the exported patch crashed the client at 0x006D6AD0); skybox models are not drawn. `Sky.cpp`'s
   zone-light load is WOTLK-gated. Terrain/models render; ambient sky may be flat. Not a crash.
 - **M2 animation not parsed** for v256 (static bind pose). Fine for doodad placement; no animated
   preview.

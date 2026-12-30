@@ -154,6 +154,7 @@ class SkyParam
 public:
     std::optional<ModelInstance> skybox;
     int skyboxFlags = 0;
+    int keptSkyboxId = 0; // 1.12: the row's LightSkybox id, kept as it is (the model is not drawn here)
 
     int Id;
 

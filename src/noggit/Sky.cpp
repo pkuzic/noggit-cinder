@@ -24,6 +24,12 @@
 
 const float skymul = 36.0f;
 
+// 1.12 LightSkybox.dbc has no flags column (id, model path only).
+static bool hasSkyboxFlags()
+{
+  return Noggit::Project::CurrentProject::get()->projectVersion != Noggit::Project::ProjectVersion::VANILLA;
+}
+
 namespace skyparams
 {
   // Map to store SkyParams globally
@@ -94,7 +100,11 @@ SkyParam::SkyParam(int paramId, Noggit::NoggitRenderContext context)
     _ocean_deep_alpha = light_param.getFloat(LightParamsDB::ocean_deep_alpha);
     _glow = light_param.getFloat(LightParamsDB::glow);
 
-    if (skybox_id)
+    if (skybox_id && !hasSkyboxFlags())
+    {
+      keptSkyboxId = skybox_id;
+    }
+    else if (skybox_id)
     {
       try
       {
@@ -111,8 +121,8 @@ SkyParam::SkyParam(int paramId, Noggit::NoggitRenderContext context)
   }
   catch (...)
   {
-    // Pre-TBC clients ship no LightParams.dbc, but the sky COLOURS live in LightIntBand.dbc (read
-    // just below), which DOES exist. Setting Id = 0 here used to discard the whole param —
+    // No LightParams row, but the sky COLOURS live in LightIntBand.dbc (read
+    // just below). Setting Id = 0 here used to discard the whole param —
     // colours included — leaving the lighting on uninitialised values, which is exactly why
     // vanilla maps render blown out in some spots and pitch black in others. Keep the param valid
     // and just default the handful of LightParams-only fields.
@@ -1618,9 +1628,16 @@ void Sky::save_to_dbc()
     bool save_floats_dbc = false;
     bool save_skybox_dbc = false;
 
-    for (int param_id = 0; param_id < NUM_SkyFloatParamsNames; param_id++)
+    // Every weather slot keeps its own param (clear, clear underwater, storm, storm underwater, death).
+    // This used to write the param shown in the editor into all of them. 1.12 has 5 slots, 3.3.5 has 8.
+    int const param_slots = std::min<int>(NUM_SkyParamsNames
+      , static_cast<int>(gLightDB.getFieldCount()) - static_cast<int>(LightDB::DataIDs));
+
+    for (int param_id = 0; param_id < param_slots; param_id++)
     {
-      auto param_opt = getCurrentParam();
+      lightDbRecord.write(LightDB::DataIDs + param_id, skyParams[param_id]);
+
+      auto param_opt = getParam(param_id);
       if (!param_opt.has_value())
         continue;
 
@@ -1646,12 +1663,12 @@ void Sky::save_to_dbc()
       // save lightparams.dbc
       if (sky_param->_need_save || sky_param->_is_new_param_record)
       {
-          save_param_dbc = true;
           try
                 {
                     DBCFile::Record light_param = sky_param->_is_new_param_record ? gLightParamsDB.addRecord(lightParam_dbc_id)
                         : gLightParamsDB.getByID(lightParam_dbc_id);
 
+                    save_param_dbc = true; // only once the row really exists
                     light_param.write(LightParamsDB::highlightSky, int(sky_param->highlight_sky()));
                     light_param.write(LightParamsDB::water_shallow_alpha, sky_param->river_shallow_alpha());
                     light_param.write(LightParamsDB::water_deep_alpha, sky_param->river_deep_alpha());
@@ -1666,7 +1683,8 @@ void Sky::save_to_dbc()
                         for (DBCFile::Iterator i = gLightSkyboxDB.begin(); i != gLightSkyboxDB.end(); ++i)
                         {
                             if (i->getString(LightSkyboxDB::filename) == sky_param->skybox.value().model->file_key().filepath()
-                                && i->getInt(LightSkyboxDB::flags) == sky_param->skyboxFlags)
+                                && (!hasSkyboxFlags()
+                                    || i->getInt(LightSkyboxDB::flags) == sky_param->skyboxFlags))
                             {
                                 int id = i->getInt(LightSkyboxDB::ID);
                                 light_param.write(LightParamsDB::skybox, id);
@@ -1680,7 +1698,8 @@ void Sky::save_to_dbc()
                           int new_skybox_dbc_id = gLightSkyboxDB.getEmptyRecordID();
                           DBCFile::Record rec = gLightSkyboxDB.addRecord(new_skybox_dbc_id);
                           rec.writeString(LightSkyboxDB::filename, sky_param->skybox.value().model->file_key().filepath());
-                          rec.write(LightSkyboxDB::flags, sky_param->skyboxFlags);
+                          if (hasSkyboxFlags())
+                            rec.write(LightSkyboxDB::flags, sky_param->skyboxFlags);
 
                           gLightSkyboxDB.save();
                           
@@ -1688,7 +1707,7 @@ void Sky::save_to_dbc()
                         }
                     }
                     else
-                        light_param.write(LightParamsDB::skybox, 0);
+                        light_param.write(LightParamsDB::skybox, sky_param->keptSkyboxId);
                 }
           catch (DBCFile::NotFound)
           {

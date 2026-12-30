@@ -494,6 +494,36 @@ bool ClientData::readFile(Listfile::FileKey const& file_key, std::vector<char>& 
   return false;
 }
 
+std::vector<std::filesystem::path> BlizzardArchive::ClientData::collectExportFiles(std::filesystem::path const& root)
+{
+    std::vector<fs::path> files;
+
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it)
+    {
+        if (it->is_directory())
+        {
+            for (auto const& entry : fs::directory_iterator(it->path()))
+            {
+                if (entry.path().extension() == ".noggitproj")
+                {
+                    it.disable_recursion_pending();
+                    break;
+                }
+            }
+            continue;
+        }
+
+        std::string const extension = it->path().extension().string();
+        // filter noggit files
+        if (!it->is_regular_file() || extension == ".noggitproj" || extension == ".json" || extension == ".ini")
+            continue;
+
+        files.push_back(it->path());
+    }
+
+    return files;
+}
+
 std::array<int, 2> BlizzardArchive::ClientData::saveLocalFilesToArchive(Archive::MPQArchive* archive, bool compress, bool compact)
 {
     // Only supports MPQ currently.
@@ -519,14 +549,9 @@ std::array<int, 2> BlizzardArchive::ClientData::saveLocalFilesToArchive(Archive:
 
 
         // Iterate through all files in the directory
-        for (const auto& entry : fs::recursive_directory_iterator(_local_path)) {
-            if (entry.is_regular_file()) {
-
-                std::string const extension = entry.path().extension().string();
-                // filter noggit files
-                if (extension == ".noggitproj" || extension == ".json" || extension == ".ini")
-                    continue;
-
+        for (const auto& path : collectExportFiles(_local_path)) {
+            fs::directory_entry const entry(path);
+            {
                 file_count++;
 
                 // use SFileAddFileEx high level function which does everything, or read manually

@@ -92,6 +92,14 @@ void DBCFile::loadFromMemory(std::uint32_t field_count, std::vector<unsigned cha
 
 void DBCFile::save()
 {
+  // A table that was never loaded has no columns. Writing it would put a bare header into the project,
+  // which then replaces the client's real table (and crashes the 1.12 client).
+  if (!fieldCount || !recordSize)
+  {
+    LogError << "Not saving " << filename << ": the table is not loaded." << std::endl;
+    return;
+  }
+
   QString str = QString(Noggit::Project::CurrentProject::get()->ProjectPath.c_str());
   if (!(str.endsWith('\\') || str.endsWith('/')))
   {
