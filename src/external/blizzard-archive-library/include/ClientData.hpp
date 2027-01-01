@@ -124,6 +124,10 @@ namespace BlizzardArchive
     std::optional<Archive::MPQArchive*> tryCreateMPQArchive(std::string const& archive_name);
     bool isMPQNameValid(std::string const& archive_name, bool exclude_base_mpqs);
 
+    /* The 1.12 client mounts every Data/patch-?.MPQ (exactly one character, whatever it is: digit, letter, '~', 0xDF...),
+       sorted by name with only A-Z folded to lower case; a later one wins. Returns full paths, lowest priority first. */
+    static std::vector<std::filesystem::path> patchArchivesInGameOrder(std::filesystem::path const& data_dir);
+
     [[nodiscard]]
     ClientVersion version() const { return _version; }
 
@@ -251,7 +255,8 @@ namespace BlizzardArchive
     // base/expansion archive; data is split by asset type. loadMPQArchive() skips any
     // that are missing, so custom clients (e.g. Turtle WoW) with extra patch-<x>.MPQ
     // archives are covered by the {number}/{character} templates below.
-    inline static constexpr std::array<std::string_view, 14> VanillaArchiveNameTemplates{
+    // {patches} = every Data/patch-<one character>.MPQ on disk, in the game's order (see patchArchivesInGameOrder).
+    inline static constexpr std::array<std::string_view, 13> VanillaArchiveNameTemplates{
                                                                                       "base.MPQ" // present on custom clients (e.g. Turtle WoW); skipped if absent
                                                                                     , "dbc.MPQ"
                                                                                     , "fonts.MPQ"
@@ -264,8 +269,7 @@ namespace BlizzardArchive
                                                                                     , "texture.MPQ"
                                                                                     , "wmo.MPQ"
                                                                                     , "patch.MPQ"
-                                                                                    , "patch-{number}.MPQ"
-                                                                                    , "patch-{character}.MPQ"
+                                                                                    , "{patches}"
     };
 
     inline static constexpr std::array<std::string_view, 6> VanillaLocaleArchiveNameTemplates{

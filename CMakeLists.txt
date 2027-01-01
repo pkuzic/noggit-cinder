@@ -312,6 +312,11 @@ ADD_EXECUTABLE(noggit
   ${force_update_file}
 )
 
+# Everwood: UTF-8 file names (client archives such as patch-<o with stroke>.mpq on a Russian Windows)
+if (MSVC)
+  target_sources(noggit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/utf8_paths.manifest)
+endif()
+
 add_library(blizzard-archive-library STATIC ${archive_sources} ${archive_headers})
 add_library(blizzard-database-library STATIC ${database_sources} ${database_headers})
 target_link_libraries(blizzard-archive-library StormLib CascLib)

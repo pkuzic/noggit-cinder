@@ -6,7 +6,10 @@
 
 #include <StormLib.h>
 
+#include <algorithm>
 #include <filesystem>
+#include <system_error>
+#include <utility>
 #include <cassert>
 #include <regex>
 
@@ -253,6 +256,39 @@ bool BlizzardArchive::ClientData::isMPQNameValid(std::string const& archive_name
     return false;
 }
 
+std::vector<fs::path> ClientData::patchArchivesInGameOrder(fs::path const& data_dir)
+{
+  std::vector<std::pair<std::u8string, fs::path>> found;
+  std::error_code ec;
+
+  for (fs::directory_iterator it(data_dir, ec), end; !ec && it != end; it.increment(ec))
+  {
+    std::u8string key = it->path().filename().u8string();
+    for (auto& c : key)
+      if (c >= u8'A' && c <= u8'Z')
+        c = static_cast<char8_t>(c + (u8'a' - u8'A'));
+
+    std::u8string_view constexpr prefix = u8"patch-", suffix = u8".mpq";
+    if (key.size() <= prefix.size() + suffix.size() || !key.starts_with(prefix) || !key.ends_with(suffix))
+      continue;
+
+    // exactly one character (UTF-8 continuation bytes do not count)
+    auto const mid = std::u8string_view(key).substr(prefix.size(), key.size() - prefix.size() - suffix.size());
+    if (std::count_if(mid.begin(), mid.end(), [](char8_t c) { return (c & 0xC0) != 0x80; }) != 1)
+      continue;
+
+    found.emplace_back(std::move(key), it->path());
+  }
+
+  std::sort(found.begin(), found.end());
+
+  std::vector<fs::path> result;
+  result.reserve(found.size());
+  for (auto& entry : found)
+    result.push_back(std::move(entry.second));
+  return result;
+}
+
 void ClientData::loadMPQArchive(std::string const& mpq_path)
 {
   if (!fs::exists(mpq_path) || fs::equivalent(mpq_path, _local_path))
@@ -319,6 +355,26 @@ void ClientData::initializeMPQStorage()
 
   for (auto const& filename : OrderedArchiveNameTemplates)
   {
+    if (filename == "{patches}")
+    {
+      for (auto const& patch : patchArchivesInGameOrder(fs::path(_path) / "Data"))
+      {
+        std::string patch_path;
+        try
+        {
+          // needs the UTF-8 code page (cmake/utf8_paths.manifest); Windows older than 10 1903 ignores it, and a name
+          // its own code page cannot hold must not stop the whole client from loading.
+          patch_path = patch.string();
+        }
+        catch (std::system_error const&)
+        {
+          continue;
+        }
+        loadMPQArchive(patch_path);
+      }
+      continue;
+    }
+
     std::string mpq_path = (fs::path(_path) / "Data" / filename).string();
 
     std::string::size_type location(std::string::npos);

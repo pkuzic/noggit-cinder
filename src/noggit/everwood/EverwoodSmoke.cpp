@@ -42,6 +42,7 @@
 #include <opengl/context.hpp>
 #include <opengl/context.inl>
 
+#include <QCryptographicHash>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
 #include <QtCore/QDir>
@@ -812,6 +813,41 @@ namespace Noggit::Everwood
           glm::vec3 pos = _view->getCamera()->position;
           expect(skies->createNewSky(sky, id, pos) != nullptr, "duplicated light as " + std::to_string(id));
         }
+      }
+      else if (cmd == "expect_client_file")
+      {
+        // expect_client_file <path in the client>: readable AND known to the file list (what the asset browser shows)
+        std::string const path = BlizzardArchive::ClientData::normalizeFilenameInternal(line.mid(cmd.size() + 1).trimmed().toStdString());
+        auto* client = Noggit::Application::NoggitApplication::instance()->clientData();
+        bool const readable = client->exists(path);
+        bool const listed = client->listfile()->pathToFileDataIDMap().contains(path);
+        expect(readable, path + " is in the client");
+        report(path + (listed ? " is listed" : " is NOT listed"));
+      }
+      else if (cmd == "expect_client_md5")
+      {
+        // expect_client_md5 <md5> <path in the client>: the copy Noggit reads is the one the game would read
+        std::string const path = BlizzardArchive::ClientData::normalizeFilenameInternal(a.mid(2).join(" ").toStdString());
+        BlizzardArchive::ClientFile file(path, Noggit::Application::NoggitApplication::instance()->clientData());
+        QByteArray const md5 = QCryptographicHash::hash(QByteArray(file.getBuffer(), static_cast<int>(file.getSize())), QCryptographicHash::Md5).toHex();
+        expect(md5 == a.value(1).toLatin1(), path + " md5 " + md5.toStdString());
+      }
+      else if (cmd == "list_client")
+      {
+        // list_client <text>: how many client files the list knows with that text in their path
+        std::string const text = a.value(1).toLower().toStdString();
+        std::size_t n = 0;
+        for (auto const& entry : Noggit::Application::NoggitApplication::instance()->clientData()->listfile()->pathToFileDataIDMap())
+          n += entry.first.find(text) != std::string::npos;
+        expect(n > 0, std::to_string(n) + " client files with " + text);
+      }
+      else if (cmd == "wmo_add")
+      {
+        // wmo_add <x> <y> <z> <path>: place a building (WoW coordinates), nothing is saved
+        std::string const path = a.mid(4).join(" ").toStdString();
+        auto* obj = _view->getWorld()->addWMOAndGetInstance(path, {ZEROPOINT - a.value(2).toFloat(), a.value(3).toFloat(), ZEROPOINT - a.value(1).toFloat()}
+                                                            , {0.f, 0.f, 0.f}, 1.f, false);
+        expect(obj != nullptr, "placed " + path);
       }
       else if (cmd == "expect_dbc_file")
       {
